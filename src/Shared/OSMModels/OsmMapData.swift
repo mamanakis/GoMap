@@ -654,16 +654,29 @@ final class OsmMapData: NSObject, NSSecureCoding {
 		try await task.value
 	}
 
+	/// Returns true if `current` can safely be replaced in-place by a newer server version.
+	/// Objects with local edits, deletions, or references in the undo/redo stacks must keep
+	/// their base version intact so undo/redo indices stay valid and uploads detect conflicts.
+	private func canServerUpdate(_ current: OsmBaseObject,
+	                             to newVersion: Int,
+	                             undoObjects: Set<OsmBaseObject>) -> Bool
+	{
+		guard current.version < newVersion else { return false }
+		return !current.isModified && !current.deleted && !undoObjects.contains(current)
+	}
+
 	/// The database is written first, from the freshly parsed objects, so that:
 	/// - it only ever contains server data, never anything the user has edited
 	/// - the background write never reads objects that the main thread might be editing
 	@MainActor
 	private func saveAndMergeSerially(_ data: OsmServerData) async throws {
-		// Skip objects we already have, unless the server's version is newer.
+		let undoObjects = undoManager.objectRefs()
+		// Skip objects we already have, unless the server's version is newer and the local
+		// object is clean and not referenced by undo/redo.
 		// (A modified object's server copy is already in the database, or in its `serverObject` field.)
 		func isNew(_ data: OsmServerObject<some Any>, current: OsmBaseObject?) -> Bool {
 			guard let current else { return true }
-			return current.version < data.version
+			return canServerUpdate(current, to: data.version, undoObjects: undoObjects)
 		}
 		// These are Sendable value types, so they can cross to the database queue as-is
 		let saveNodes = data.nodes.filter { isNew($0, current: nodes[$0.ident]) }
@@ -736,9 +749,11 @@ final class OsmMapData: NSObject, NSSecureCoding {
 		consistencyCheck()
 #endif
 
+		let undoObjects = undoManager.objectRefs()
+
 		for newNode in newData.nodes {
 			if let currentNode = nodes[newNode.ident] {
-				if currentNode.version < newNode.version {
+				if canServerUpdate(currentNode, to: newNode.version, undoObjects: undoObjects) {
 #if DEBUG
 					print("update node \(newNode.ident): \(currentNode.version) -> \(newNode.version)")
 #endif
@@ -757,7 +772,7 @@ final class OsmMapData: NSObject, NSSecureCoding {
 
 		for newWay in newData.ways {
 			if let currentWay = ways[newWay.ident] {
-				if currentWay.version < newWay.version {
+				if canServerUpdate(currentWay, to: newWay.version, undoObjects: undoObjects) {
 #if DEBUG
 					print("update way \(newWay.ident): \(currentWay.version) -> \(newWay.version)")
 #endif
@@ -777,7 +792,7 @@ final class OsmMapData: NSObject, NSSecureCoding {
 
 		for newRelation in newData.relations {
 			if let currentRelation = relations[newRelation.ident] {
-				if currentRelation.version < newRelation.version {
+				if canServerUpdate(currentRelation, to: newRelation.version, undoObjects: undoObjects) {
 #if DEBUG
 					print("update relation \(newRelation.ident): \(currentRelation.version) -> \(newRelation.version)")
 #endif
