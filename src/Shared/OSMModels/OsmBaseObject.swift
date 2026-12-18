@@ -732,6 +732,8 @@ class OsmBaseObject: NSObject, NSSecureCoding, NSCopying {
 					return v1 * 0.3048 // meters/foot
 				} else if scanner.scanString("yd") != nil {
 					return v1 * 0.9144 // meters/yard
+				} else {
+					return v1 // meters (OSM default)
 				}
 			}
 			return 0.0
