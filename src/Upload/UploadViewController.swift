@@ -258,21 +258,26 @@ private final class GroupSectionHeader: UITableViewHeaderFooterView {
 
 	var isChecked: Bool = false {
 		didSet {
-			let name = isChecked ? "checkmark.circle.fill" : "circle"
-			checkImageView.image = UIImage(systemName: name)
-			checkImageView.tintColor = isChecked ? .systemBlue : .secondaryLabel
+			updateCheckImage()
 		}
 	}
 
 	var isEnabled: Bool = true {
 		didSet {
-			if !isEnabled {
-				let name = "xmark.circle"
-				checkImageView.image = UIImage(systemName: name)
-				checkImageView.tintColor = .systemRed
-			}
+			updateCheckImage()
 			contentView.alpha = isEnabled ? 1.0 : 0.6
 			gestureRecognizers?.forEach { $0.isEnabled = isEnabled }
+		}
+	}
+
+	private func updateCheckImage() {
+		if !isEnabled {
+			checkImageView.image = UIImage(systemName: "xmark.circle")
+			checkImageView.tintColor = .systemRed
+		} else {
+			let name = isChecked ? "checkmark.circle.fill" : "circle"
+			checkImageView.image = UIImage(systemName: name)
+			checkImageView.tintColor = isChecked ? .systemBlue : .secondaryLabel
 		}
 	}
 
@@ -985,24 +990,22 @@ class UploadViewController: UIViewController {
 				tableView.isUserInteractionEnabled = true
 				performSegue(withIdentifier: "loginSegue", sender: self)
 				return
-			} catch OsmMapData.Error.serverSkippedDelete,
-				OsmMapData.Error.serverReturnedUnknownObjectId
-			{
-				progressView.stopAnimating()
-				cancelButton.isEnabled = true
-				tableView.isUserInteractionEnabled = true
-				updateActionButtons()
-				Self.presentUploadError(vc: self,
-				                        NSLocalizedString(
-				                        	"Upload succeeded but the server returned mismatched data.\n\nYou should use Clear Cache > OSM Data before continuing to map.",
-				                        	comment: "'Clear Cache' and 'OSM Data' should match what your language uses for the same terms in Display settings"))
-				return
 			} catch {
 				progressView.stopAnimating()
 				cancelButton.isEnabled = true
 				tableView.isUserInteractionEnabled = true
 				updateActionButtons()
-				Self.presentUploadError(vc: self, error.localizedDescription)
+				let message: String
+				switch error {
+				case OsmMapData.Error.serverSkippedDelete,
+				     OsmMapData.Error.serverReturnedUnknownObjectId(_):
+					message = NSLocalizedString(
+						"Upload succeeded but the server returned mismatched data.\n\nYou should use Clear Cache > OSM Data before continuing to map.",
+						comment: "'Clear Cache' and 'OSM Data' should match what your language uses for the same terms in Display settings")
+				default:
+					message = error.localizedDescription
+				}
+				Self.presentUploadError(vc: self, message)
 				return
 			}
 		}
