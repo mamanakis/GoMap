@@ -1353,6 +1353,7 @@ final class OsmMapData: NSObject, NSSecureCoding {
 		relations.removeAll()
 		region.rootQuad.reset()
 		spatial.rootQuad.reset()
+		invalidateParentRelationCache()
 
 		Database.dispatchQueue.async(execute: {
 			try? Database.delete(withName: "")
@@ -1999,6 +2000,7 @@ extension OsmMapData {
 			_ = relation.resolveToMapData(self)
 			spatial.updateMember(relation, fromBox: bbox)
 		}
+		invalidateParentRelationCache()
 
 		t = CACurrentMediaTime() - t
 		print("Discard sweep time = \(t)")
