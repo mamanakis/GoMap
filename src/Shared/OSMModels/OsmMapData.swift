@@ -632,14 +632,21 @@ final class OsmMapData: NSObject, NSSecureCoding {
 	@MainActor
 	private var previousSaveAndMerge: Task<Void, any Swift.Error>?
 
+	/// Number of in-flight saveAndMerge calls. While > 0, `discardStaleData` must not
+	/// snapshot `unmodifiedServerData()` and replace the SQLite database behind an
+	/// unmerged download write.
+	private var activeSaveAndMergeCount = 0
+
 	/// Saves data downloaded from the server to the database, then merges it into memory.
 	/// Calls are serialized: a new download is not processed until the previous one has merged.
 	/// This ensures that when determining which nodes to save they will already exist in the
 	/// nodes diectionary.
 	@MainActor
 	func saveAndMerge(_ data: OsmServerData) async throws {
+		activeSaveAndMergeCount += 1
 		let previous = previousSaveAndMerge
 		let task = Task { @MainActor in
+			defer { self.activeSaveAndMergeCount -= 1 }
 			_ = try? await previous?.value // wait for the prior download, but don't inherit its error
 			try await self.saveAndMergeSerially(data)
 		}
@@ -1738,7 +1745,7 @@ extension OsmMapData {
 #else
 		let minTimeBetweenDiscards = 60.0 // seconds
 #endif
-		if modificationCount() > 0 {
+		if modificationCount() > 0 || activeSaveAndMergeCount > 0 {
 			return false
 		}
 		let undoObjects = undoManager.objectRefs()
