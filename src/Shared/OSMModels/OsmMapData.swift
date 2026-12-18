@@ -946,17 +946,22 @@ final class OsmMapData: NSObject, NSSecureCoding {
 	{
 		guard !remappedIds.isEmpty else { return }
 
+		func remapMember(_ member: OsmMember) -> Bool {
+			let oldExtId = OsmExtendedIdentifier(member.type, member.ref)
+			guard let newId = remappedIds[oldExtId] else { return false }
+			member.updateRef(newId)
+			if member.obj == nil,
+			   let resolved = object(withExtendedIdentifier: OsmExtendedIdentifier(member.type, newId))
+			{
+				member.resolveRef(to: resolved)
+			}
+			return true
+		}
+
 		for relation in relations.values {
 			var didUpdate = false
 			for member in relation.members {
-				let oldExtId = OsmExtendedIdentifier(member.type, member.ref)
-				if let newId = remappedIds[oldExtId] {
-					member.updateRef(newId)
-					if member.obj == nil,
-					   let resolved = object(withExtendedIdentifier: OsmExtendedIdentifier(member.type, newId))
-					{
-						member.resolveRef(to: resolved)
-					}
+				if remapMember(member) {
 					didUpdate = true
 				}
 			}
@@ -968,6 +973,13 @@ final class OsmMapData: NSObject, NSSecureCoding {
 			{
 				sqlUpdate[relation] = true
 			}
+		}
+
+		// Also remap OsmMember instances retained inside undo/redo actions (e.g., a newly
+		// created member that was removed from a relation before a selective upload) so
+		// undoing cannot restore a stale negative ref.
+		for member in undoManager.memberRefs() {
+			_ = remapMember(member)
 		}
 	}
 
