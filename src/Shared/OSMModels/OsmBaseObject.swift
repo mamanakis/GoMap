@@ -441,6 +441,8 @@ class OsmBaseObject: NSObject, NSSecureCoding, NSCopying {
 	func serverUpdate<Body>(header data: OsmServerObject<Body>) {
 		assert(ident == data.ident)
 		assert(version < data.version)
+		assert(!isModified)
+		assert(!deleted)
 		tags = data.tags
 		user = data.user
 		timestamp = data.timestamp
