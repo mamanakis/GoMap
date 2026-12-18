@@ -1765,6 +1765,7 @@ final class MainViewController: UIViewController, DPadDelegate,
 	}
 
 	func dPadPress(_ shift: CGPoint) {
+<<<<<<< HEAD
 		let scale: CGFloat = 0.5
 		let rotation = CGFloat(viewPort.mapTransform.rotation())
 
@@ -1780,6 +1781,12 @@ final class MainViewController: UIViewController, DPadDelegate,
 			y: -rotatedScreenShift.y * scale
 		))
 
+=======
+		let scale = 0.5
+		let rotation = viewPort.mapTransform.rotation()
+		let delta = shift.applying(CGAffineTransform(rotationAngle: rotation).scaledBy(x: scale, y: scale))
+		let newOffset = mapLayersView.aerialLayer.imageryOffsetMeters.plus(delta)
+>>>>>>> master
 		mapLayersView.aerialLayer.imageryOffsetMeters = newOffset
 		updateAerialAlignmentButton()
 	}
