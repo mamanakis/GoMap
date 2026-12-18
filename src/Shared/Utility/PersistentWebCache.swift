@@ -196,6 +196,10 @@ final class PersistentWebCache<T: AnyObject> {
 				   let data = try? result.get()
 				{
 					Task(priority: .medium) {
+						try? FileManager.default.createDirectory(
+							at: self.cacheDirectory,
+							withIntermediateDirectories: true,
+							attributes: nil)
 						try? data.write(to: filePath, options: [.atomic])
 					}
 				}
