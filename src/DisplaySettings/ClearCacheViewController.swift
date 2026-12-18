@@ -186,6 +186,9 @@ class ClearCacheViewController: TableViewControllerMac {
 			clearCachesDirectory()
 			URLCache.shared.removeAllCachedResponses()
 			WikiPage.shared.resetCache()
+			NsiLogoDatabase.shared.logoCache.removeAllObjects()
+			TileServer.resetIconCache()
+			appDelegate.mainView.mapLayersView.aerialLayer.purgeTileCache()
 		}
 		dismiss(animated: true)
 	}

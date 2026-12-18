@@ -39,6 +39,10 @@ final class TileServer: Equatable, Codable {
 		return cache
 	}()
 
+	static func resetIconCache() {
+		iconCache.removeAllObjects()
+	}
+
 	let name: String
 	let identifier: String
 	let url: String
