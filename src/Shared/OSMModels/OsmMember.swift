@@ -9,7 +9,7 @@
 final class OsmMember: NSObject, NSSecureCoding, Codable {
 	static let supportsSecureCoding = true
 
-	let ref: OsmIdentifier
+	private(set) var ref: OsmIdentifier
 	let type: OSM_TYPE // way, node, or relation
 	let role: String?
 	private(set) var obj: OsmBaseObject?
@@ -62,6 +62,11 @@ final class OsmMember: NSObject, NSSecureCoding, Codable {
 		try c.encode(type, forKey: .type)
 		try c.encode(ref, forKey: .ref)
 		try c.encodeIfPresent(role, forKey: .role)
+	}
+
+	func updateRef(_ newRef: OsmIdentifier) {
+		DbgAssert(obj == nil || obj?.ident == newRef)
+		ref = newRef
 	}
 
 	func deresolveRef() {
