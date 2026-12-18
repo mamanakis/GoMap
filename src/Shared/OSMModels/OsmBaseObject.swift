@@ -102,25 +102,26 @@ class OsmBaseObject: NSObject, NSSecureCoding, NSCopying {
 		deleted = false
 	}
 
+	// Identity-based hashing and equality: each OSM object has a single canonical instance
+	// in memory, and `ident` mutates from a negative placeholder to a positive server ID
+	// on upload. Hashing by `ident` would corrupt any `Set<OsmBaseObject>` or dictionary
+	// (e.g. `MapView.shownObjects`, `ConnectedObjects.objects`) holding the object across
+	// an upload.
 	override var hash: Int {
-		var hasher = Hasher()
-		hasher.combine(ident)
-		return hasher.finalize()
+		return ObjectIdentifier(self).hashValue
 	}
 
-	// The default NSObject isEqual checks for object equivalence which is incorrect for us
 	override func isEqual(_ other: Any?) -> Bool {
 		guard let other = other as? OsmBaseObject
 		else {
-			DbgAssert(false)
 			return false
 		}
 		if self === other {
 			return true
 		}
-		let equal = ident == other.ident && type(of: self) === type(of: other)
-		DbgAssert(!equal) // There should never be more than one copy of an object
-		return equal
+		// There should never be more than one copy of an object
+		DbgAssert(ident != other.ident || type(of: self) !== type(of: other))
+		return false
 	}
 
 	func encode(with coder: NSCoder) {
