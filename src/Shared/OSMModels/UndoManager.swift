@@ -335,6 +335,16 @@ class MyUndoManager: NSObject, NSSecureCoding {
 		return refs
 	}
 
+	func memberRefs() -> [OsmMember] {
+		var members: [OsmMember] = []
+		for stack in [undoStack, redoStack] {
+			for action in stack {
+				members.append(contentsOf: action.type.osmMembers)
+			}
+		}
+		return members
+	}
+
 	func encode(with coder: NSCoder) {
 		coder.encode(undoStack, forKey: "undoStack")
 		coder.encode(redoStack, forKey: "redoStack")

@@ -306,4 +306,22 @@ extension OsmEditOperation {
 			return rel
 		}
 	}
+
+	/// Any `OsmMember` instances stored inside this operation (for remapping IDs after upload).
+	var osmMembers: [OsmMember] {
+		switch self {
+		case let .assignMembers(_, members):
+			return members
+		case let .addMember(_, member, _):
+			return [member]
+		case .setDeleted,
+		     .setTags,
+		     .moveNode,
+		     .addNode,
+		     .removeNode,
+		     .removeMember,
+		     .comment:
+			return []
+		}
+	}
 }
