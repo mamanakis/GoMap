@@ -17,12 +17,16 @@ let USE_RTREE = 0
 enum DatabaseError: LocalizedError {
 	case wayReferencedByNodeDoesNotExist
 	case relationReferencedByMemberDoesNotExist
+	case corruptWayNodes
+	case corruptRelationMembers
 	case unlinkFailed(Int32)
 
 	public var errorDescription: String? {
 		switch self {
 		case .wayReferencedByNodeDoesNotExist: return "DatabaseError.wayReferencedByNodeDoesNotExist"
 		case .relationReferencedByMemberDoesNotExist: return "DatabaseError.relationReferencedByMemberDoesNotExist"
+		case .corruptWayNodes: return "DatabaseError.corruptWayNodes"
+		case .corruptRelationMembers: return "DatabaseError.corruptRelationMembers"
 		case let .unlinkFailed(rc): return "DatabaseError.unlinkFailed(\(rc))"
 		}
 	}
@@ -541,18 +545,24 @@ final class Database {
 			let changeset = wayStatement.columnInt64(4)
 			let uid = wayStatement.columnInt32(5)
 			let nodecount = wayStatement.columnInt32(6)
+			guard nodecount >= 0 else {
+				throw DatabaseError.corruptWayNodes
+			}
 			let tags = tagsDict[ident] ?? [:]
 			wayMeta[ident] = WayMetadata(
 				user: user, timestamp: timestamp, tags: tags,
 				version: version, uid: uid, changeset: changeset,
-				nodeRefs: [OsmIdentifier](repeating: -1, count: Int(nodecount)))
+				nodeRefs: [OsmIdentifier](repeating: 0, count: Int(nodecount)))
 		}
 
 		// Fill in node IDs by index
 		try fillNodeRefs(into: &wayMeta)
 
-		return wayMeta.map { ident, meta in
-			OsmServerWay(
+		return try wayMeta.map { ident, meta in
+			guard !meta.nodeRefs.contains(0) else {
+				throw DatabaseError.corruptWayNodes
+			}
+			return OsmServerWay(
 				ident: ident,
 				version: Int(meta.version),
 				changeset: meta.changeset,
@@ -570,12 +580,15 @@ final class Database {
 		while try nodeStatement.step(hasResult: Sqlite.ROW) {
 			let ident = nodeStatement.columnInt64(0)
 			let node_id = nodeStatement.columnInt64(1)
-			let node_index = nodeStatement.columnInt32(2)
+			let node_index = Int(nodeStatement.columnInt32(2))
 
-			guard wayMeta[ident] != nil else {
+			guard let count = wayMeta[ident]?.nodeRefs.count else {
 				throw DatabaseError.wayReferencedByNodeDoesNotExist
 			}
-			wayMeta[ident]!.nodeRefs[Int(node_index)] = node_id
+			guard node_index >= 0, node_index < count else {
+				throw DatabaseError.corruptWayNodes
+			}
+			wayMeta[ident]!.nodeRefs[node_index] = node_id
 		}
 	}
 
@@ -603,6 +616,9 @@ final class Database {
 			let changeset = relationStatement.columnInt64(4)
 			let uid = relationStatement.columnInt32(5)
 			let membercount = relationStatement.columnInt32(6)
+			guard membercount >= 0 else {
+				throw DatabaseError.corruptRelationMembers
+			}
 			let tags = tagsDict[ident] ?? [:]
 			relationMeta[ident] = RelationMetadata(
 				user: user, timestamp: timestamp, tags: tags,
@@ -612,8 +628,14 @@ final class Database {
 
 		try fillMembers(into: &relationMeta)
 
-		return relationMeta.map { ident, meta in
-			OsmServerRelation(
+		return try relationMeta.map { ident, meta in
+			let members = try meta.members.map { member -> OsmServerMember in
+				guard let member else {
+					throw DatabaseError.corruptRelationMembers
+				}
+				return member
+			}
+			return OsmServerRelation(
 				ident: ident,
 				version: Int(meta.version),
 				changeset: meta.changeset,
@@ -621,7 +643,7 @@ final class Database {
 				uid: Int(meta.uid),
 				timestamp: meta.timestamp,
 				tags: meta.tags,
-				body: meta.members.map { $0! })
+				body: members)
 		}
 	}
 
@@ -633,13 +655,16 @@ final class Database {
 			let type = memberStatement.columnText(1)
 			let ref = memberStatement.columnInt64(2)
 			let role = memberStatement.columnText(3)
-			let member_index = memberStatement.columnInt32(4)
+			let member_index = Int(memberStatement.columnInt32(4))
 
-			guard relationMeta[ident] != nil else {
+			guard let count = relationMeta[ident]?.members.count else {
 				throw DatabaseError.relationReferencedByMemberDoesNotExist
 			}
+			guard member_index >= 0, member_index < count else {
+				throw DatabaseError.corruptRelationMembers
+			}
 			let member = try OsmServerMember(type: OSM_TYPE(string: type), ref: ref, role: role)
-			relationMeta[ident]!.members[Int(member_index)] = member
+			relationMeta[ident]!.members[member_index] = member
 		}
 	}
 }
