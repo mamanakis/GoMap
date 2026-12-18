@@ -1111,8 +1111,17 @@ final class OsmMapData: NSObject, NSSecureCoding {
 			skippedDelete = try await uploadChangeset(xml: xml, changesetID: changesetID)
 		}
 
-		try await closeChangeset(changesetID)
+		// The server has accepted the diff and updateSql() has synchronously persisted
+		// the updated objects to SQLite, so prune the uploaded undo groups and update
+		// the archive before closing the changeset (which may fail independently).
 		undoManager.removeGroups(groupIds)
+		archiveModifiedData()
+		if modificationCount() == 0 {
+			// Everything is on the server, so there's nothing left to lose on a downgrade.
+			OsmMapDataArchiver.removeLegacyArchives()
+		}
+
+		try await closeChangeset(changesetID)
 
 		if skippedDelete {
 			// The upload is complete and our state is consistent, but tell the user to refresh.
@@ -1450,11 +1459,6 @@ final class OsmMapData: NSObject, NSSecureCoding {
 		}
 		if !ok {
 			region.rootQuad.reset()
-		}
-		archiveModifiedData()
-		if modificationCount() == 0 {
-			// Everything is on the server, so there's nothing left to lose on a downgrade.
-			OsmMapDataArchiver.removeLegacyArchives()
 		}
 	}
 
