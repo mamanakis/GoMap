@@ -874,6 +874,7 @@ final class OsmMapData: NSObject, NSSecureCoding {
 		let timestamp = Date()
 		let userName = AppDelegate.shared.userName ?? ""
 		var sqlUpdate: [OsmBaseObject: Bool] = [:]
+		var remappedIds: [OsmExtendedIdentifier: OsmIdentifier] = [:]
 		var skippedDelete = false
 		for element in (diffResult.children ?? []).compactMap({ $0 as? DDXMLElement }) {
 			guard let name = element.name,
@@ -890,26 +891,74 @@ final class OsmMapData: NSObject, NSSecureCoding {
 				skippedDelete = try OsmMapData.updateObjectDictionary(&nodes, oldId: oldId, newId: newId,
 				                                                      version: newVersion, changeset: changesetID,
 				                                                      user: userName, timestamp: timestamp,
-				                                                      sqlUpdate: &sqlUpdate)
+				                                                      sqlUpdate: &sqlUpdate,
+				                                                      remappedIds: &remappedIds)
 					|| skippedDelete
 			case "way":
 				skippedDelete = try OsmMapData.updateObjectDictionary(&ways, oldId: oldId, newId: newId,
 				                                                      version: newVersion, changeset: changesetID,
 				                                                      user: userName, timestamp: timestamp,
-				                                                      sqlUpdate: &sqlUpdate)
+				                                                      sqlUpdate: &sqlUpdate,
+				                                                      remappedIds: &remappedIds)
 					|| skippedDelete
 			case "relation":
 				skippedDelete = try OsmMapData.updateObjectDictionary(&relations, oldId: oldId, newId: newId,
 				                                                      version: newVersion, changeset: changesetID,
 				                                                      user: userName, timestamp: timestamp,
-				                                                      sqlUpdate: &sqlUpdate)
+				                                                      sqlUpdate: &sqlUpdate,
+				                                                      remappedIds: &remappedIds)
 					|| skippedDelete
 			default:
 				DLog("Bad upload diff document")
 			}
 		}
+		remapRelationMemberRefs(remappedIds, sqlUpdate: &sqlUpdate)
+		invalidateParentRelationCache()
 		updateSql(sqlUpdate)
 		return skippedDelete
+	}
+
+	private func remapRelationMemberRefs(
+		_ remappedIds: [OsmExtendedIdentifier: OsmIdentifier],
+		sqlUpdate: inout [OsmBaseObject: Bool])
+	{
+		guard !remappedIds.isEmpty else { return }
+
+		func remapMember(_ member: OsmMember) -> Bool {
+			let oldExtId = OsmExtendedIdentifier(member.type, member.ref)
+			guard let newId = remappedIds[oldExtId] else { return false }
+			member.updateRef(newId)
+			if member.obj == nil,
+			   let resolved = object(withExtendedIdentifier: OsmExtendedIdentifier(member.type, newId))
+			{
+				member.resolveRef(to: resolved)
+			}
+			return true
+		}
+
+		for relation in relations.values {
+			var didUpdate = false
+			for member in relation.members {
+				if remapMember(member) {
+					didUpdate = true
+				}
+			}
+			if didUpdate,
+			   relation.ident > 0,
+			   !relation.isModified,
+			   !relation.deleted,
+			   sqlUpdate[relation] == nil
+			{
+				sqlUpdate[relation] = true
+			}
+		}
+
+		// Also remap OsmMember instances retained inside undo/redo actions (e.g., a newly
+		// created member that was removed from a relation before a selective upload) so
+		// undoing cannot restore a stale negative ref.
+		for member in undoManager.memberRefs() {
+			_ = remapMember(member)
+		}
 	}
 
 	// can be called by UploadViewController to manually close a changeset that had errors and couldn't be completed.
@@ -928,7 +977,8 @@ final class OsmMapData: NSObject, NSSecureCoding {
 		changeset: Int64,
 		user: String,
 		timestamp: Date,
-		sqlUpdate: inout [OsmBaseObject: Bool]) throws -> Bool
+		sqlUpdate: inout [OsmBaseObject: Bool],
+		remappedIds: inout [OsmExtendedIdentifier: OsmIdentifier]) throws -> Bool
 	{
 		guard let object = dictionary[oldId] else {
 			throw Error.serverReturnedUnknownObjectId(oldId)
@@ -951,6 +1001,7 @@ final class OsmMapData: NSObject, NSSecureCoding {
 			sqlUpdate[object] = false // mark for deletion
 			return true
 		}
+		let oldExtendedId = object.extendedIdentifier
 		object.serverUpdate(ident: newId,
 		                    version: newVersion,
 		                    changeset: changeset,
@@ -963,6 +1014,7 @@ final class OsmMapData: NSObject, NSSecureCoding {
 			assert(oldId < 0 && newId > 0)
 			dictionary.removeValue(forKey: oldId)
 			dictionary[object.ident] = object
+			remappedIds[oldExtendedId] = newId
 		} else {
 			assert(oldId > 0)
 		}
@@ -1071,8 +1123,17 @@ final class OsmMapData: NSObject, NSSecureCoding {
 			skippedDelete = try await uploadChangeset(xml: xml, changesetID: changesetID)
 		}
 
-		try await closeChangeset(changesetID)
+		// The server has accepted the diff and updateSql() has synchronously persisted
+		// the updated objects to SQLite, so prune the uploaded undo groups and update
+		// the archive before closing the changeset (which may fail independently).
 		undoManager.removeGroups(groupIds)
+		archiveModifiedData()
+		if modificationCount() == 0 {
+			// Everything is on the server, so there's nothing left to lose on a downgrade.
+			OsmMapDataArchiver.removeLegacyArchives()
+		}
+
+		try await closeChangeset(changesetID)
 
 		if skippedDelete {
 			// The upload is complete and our state is consistent, but tell the user to refresh.
@@ -1411,11 +1472,6 @@ final class OsmMapData: NSObject, NSSecureCoding {
 		if !ok {
 			region.rootQuad.reset()
 		}
-		archiveModifiedData()
-		if modificationCount() == 0 {
-			// Everything is on the server, so there's nothing left to lose on a downgrade.
-			OsmMapDataArchiver.removeLegacyArchives()
-		}
 	}
 
 	func archiveModifiedData() {
@@ -1577,6 +1633,7 @@ extension OsmMapData {
 					case .RELATION:
 						assert(relations[object.ident] === object)
 					}
+					assert(member.ref == object.ident)
 					assert(object.parentRelations.contains(relation))
 					allMembers.insert(object)
 				}
