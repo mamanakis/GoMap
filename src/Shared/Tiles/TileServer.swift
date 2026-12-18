@@ -99,7 +99,7 @@ final class TileServer: Equatable, Codable {
 		let identifier = try container.decode(String.self, forKey: .identifier)
 		let url = try container.decode(String.self, forKey: .url)
 		let best = try container.decode(Bool.self, forKey: .best)
-		let overlay = try container.decode(Bool.self, forKey: .overlay)
+		let overlay = try container.decodeIfPresent(Bool.self, forKey: .overlay) ?? false
 		let apiKey = try container.decode(String.self, forKey: .apiKey)
 		let maxZoom = try container.decode(Int.self, forKey: .maxZoom)
 		let roundZoomUp = try container.decode(Bool.self, forKey: .roundZoomUp)
@@ -125,6 +125,7 @@ final class TileServer: Equatable, Codable {
 		try container.encode(identifier, forKey: .identifier)
 		try container.encode(url, forKey: .url)
 		try container.encode(best, forKey: .best)
+		try container.encode(overlay, forKey: .overlay)
 		try container.encode(apiKey, forKey: .apiKey)
 		try container.encode(maxZoom, forKey: .maxZoom)
 		try container.encode(roundZoomUp, forKey: .roundZoomUp)
@@ -695,8 +696,8 @@ final class TileServer: Equatable, Codable {
 			                               with: wmsProjection.replacingOccurrences(of: "EPSG:", with: ""))
 			url = url.replacingOccurrences(of: "{w}", with: "\(minXmaxY.x)")
 			url = url.replacingOccurrences(of: "{s}", with: "\(maxXminY.y)")
-			url = url.replacingOccurrences(of: "{n}", with: "\(maxXminY.x)")
-			url = url.replacingOccurrences(of: "{e}", with: "\(minXmaxY.y)")
+			url = url.replacingOccurrences(of: "{e}", with: "\(maxXminY.x)")
+			url = url.replacingOccurrences(of: "{n}", with: "\(minXmaxY.y)")
 		} else {
 			// TMS
 			let u = TileToQuadKey(x: tileX, y: tileY, z: zoom)
