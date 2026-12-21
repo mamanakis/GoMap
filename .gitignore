@@ -20,3 +20,4 @@ DerivedData/
 *.ipa
 
 src/presets/brandIcons/
+.aider*
