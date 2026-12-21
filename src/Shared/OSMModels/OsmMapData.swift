@@ -750,23 +750,63 @@ final class OsmMapData: NSObject, NSSecureCoding {
 #endif
 
 		let undoObjects = undoManager.objectRefs()
+		var movedWayNodes: [OsmNode: OsmServerNode] = [:]
 
 		for newNode in newData.nodes {
 			if let currentNode = nodes[newNode.ident] {
-				if canServerUpdate(currentNode, to: newNode.version, undoObjects: undoObjects) {
+				if let pending = movedWayNodes[currentNode] {
+					if newNode.version > pending.version {
+						movedWayNodes[currentNode] = newNode
+					}
+				} else if canServerUpdate(currentNode, to: newNode.version, undoObjects: undoObjects) {
+					if currentNode.wayCount > 0,
+					   currentNode.latLon.lat != newNode.latLon.lat || currentNode.latLon.lon != newNode.latLon.lon
+					{
+						// Defer until we snapshot parent ways' old bounding boxes
+						movedWayNodes[currentNode] = newNode
+					} else {
 #if DEBUG
-					print("update node \(newNode.ident): \(currentNode.version) -> \(newNode.version)")
+						print("update node \(newNode.ident): \(currentNode.version) -> \(newNode.version)")
 #endif
-					// already exists, so do an in-place update
-					let bbox = currentNode.boundingBox
-					currentNode.serverUpdate(with: newNode)
-					spatial.updateMember(currentNode, fromBox: bbox)
+						// already exists, so do an in-place update
+						let bbox = currentNode.boundingBox
+						currentNode.serverUpdate(with: newNode)
+						spatial.updateMember(currentNode, fromBox: bbox)
+					}
 				}
 			} else {
 				let node = OsmNode(newNode)
 				node.mapData = self
 				nodes[node.ident] = node
 				spatial.addMember(node)
+			}
+		}
+
+		if !movedWayNodes.isEmpty {
+			// Snapshot parent ways' bounding boxes before moving their nodes,
+			// so spatial.updateMember removes them from the correct old quads
+			// even if a way's cached _boundingBox was previously cleared.
+			var affectedWays: [(way: OsmWay, oldBbox: OSMRect)] = []
+			for way in ways.values {
+				if way.nodes.contains(where: { movedWayNodes[$0] != nil }) {
+					affectedWays.append((way, way.boundingBox))
+				}
+			}
+
+			for (currentNode, newNode) in movedWayNodes {
+#if DEBUG
+				print("update node \(newNode.ident): \(currentNode.version) -> \(newNode.version)")
+#endif
+				let bbox = currentNode.boundingBox
+				currentNode.serverUpdate(with: newNode)
+				spatial.updateMember(currentNode, fromBox: bbox)
+			}
+
+			for (way, oldBbox) in affectedWays {
+				way.clearCachedProperties()
+				if !way.deleted {
+					spatial.updateMember(way, fromBox: oldBbox)
+				}
 			}
 		}
 
@@ -1313,6 +1353,7 @@ final class OsmMapData: NSObject, NSSecureCoding {
 		relations.removeAll()
 		region.rootQuad.reset()
 		spatial.rootQuad.reset()
+		invalidateParentRelationCache()
 
 		Database.dispatchQueue.async(execute: {
 			try? Database.delete(withName: "")
@@ -1959,6 +2000,7 @@ extension OsmMapData {
 			_ = relation.resolveToMapData(self)
 			spatial.updateMember(relation, fromBox: bbox)
 		}
+		invalidateParentRelationCache()
 
 		t = CACurrentMediaTime() - t
 		print("Discard sweep time = \(t)")
