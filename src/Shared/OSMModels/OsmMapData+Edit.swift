@@ -275,9 +275,13 @@ extension OsmMapData {
 	}
 
 	func canOrthogonalizeWay(_ way: OsmWay) throws -> EditAction {
-		// needs a closed way to work properly.
-		if !(way.isWay() != nil) || !way.isClosed() || way.nodes.count < 5 {
-			throw EditError.text(NSLocalizedString("Requires a closed way with at least 4 nodes", comment: ""))
+		let isClosed = way.isClosed()
+		if !(way.isWay() != nil) || (isClosed ? way.nodes.count < 5 : way.nodes.count < 3) {
+			throw EditError.text(NSLocalizedString(
+				isClosed
+					? "Requires a closed way with at least 4 nodes"
+					: "Requires an open way with at least 3 nodes",
+				comment: ""))
 		}
 
 #if false
@@ -294,33 +298,39 @@ extension OsmMapData {
 			rectoLowerThreshold = cos((90 - rectoThreshold) * .pi / 180)
 			rectoUpperThreshold = cos(rectoThreshold * .pi / 180)
 
-			var points = way.nodes.dropLast().map({
+			// For open ways, include all nodes so wrap-around indexing forms a virtual closing edge.
+			var points = (isClosed ? Array(way.nodes.dropLast()) : way.nodes).map({
 				OSMPoint(x: $0.latLon.lon, y: lat2latp($0.latLon.lat))
 			})
 
 			let epsilon = 1e-4
 
 			if points.count == 3 {
-				var score = 0.0
-				var corner = 0
-				var dotp = 1.0
+				// Pin the two endpoints (0 and 2) and move only the middle vertex (1).
+				let corner = 1
+				let originalPoint = points[corner]
 
 				for _ in 0..<1000 {
-					let motions = points.indices.map {
-						calcMotion(points[$0], $0, points, &corner, &dotp)
+					var tempCorner = corner
+					var dotp = 1.0
+					let motion = calcMotion(points[corner], corner, points, &tempCorner, &dotp)
+					if motion.x.isNaN || motion.y.isNaN || (motion.x == 0 && motion.y == 0) {
+						break
 					}
-					points[corner] = Add(points[corner], motions[corner])
-					score = dotp
+					points[corner] = Add(points[corner], motion)
+					let score = abs(filterDotProduct(normalizedDotProduct(corner, points)))
 					if score < epsilon {
 						break
 					}
 				}
 
 				// apply new position
-				let node = way.nodes[corner]
-				let latLon = LatLon(x: points[corner].x,
-				                    y: latp2lat(points[corner].y))
-				setLatLon(latLon, forNode: node)
+				if !(points[corner] == originalPoint) {
+					let node = way.nodes[corner]
+					let latLon = LatLon(x: points[corner].x,
+					                    y: latp2lat(points[corner].y))
+					setLatLon(latLon, forNode: node)
+				}
 			} else {
 				let originalPoints = points
 				var bestScore = 1e9
@@ -362,6 +372,9 @@ extension OsmMapData {
 				// remove empty nodes on straight sections
 				// * deleting nodes that are referenced by non-downloaded ways could case data loss
 				for i in points.indices.reversed() {
+					if !isClosed, i == 0 || i == points.count - 1 {
+						continue
+					}
 					let node = way.nodes[i]
 
 					if node.wayCount > 1 || node.parentRelations.count > 0 || node.hasInterestingTags() {

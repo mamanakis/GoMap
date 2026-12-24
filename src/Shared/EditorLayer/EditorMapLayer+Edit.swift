@@ -774,6 +774,9 @@ extension EditorMapLayer {
 					]
 				} else {
 					// line
+					if selectedWay.nodes.count >= 3 {
+						actionList.append(.RECTANGULARIZE)
+					}
 					actionList += [.STRAIGHTEN, .REVERSE, .DUPLICATE, .CREATE_RELATION]
 				}
 			}
