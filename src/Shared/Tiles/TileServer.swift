@@ -602,8 +602,9 @@ final class TileServer: Equatable, Codable {
 			                                          	completion()
 			                                          })
 			{
-				_attributionIcon = Self.scaleAttribution(icon: icon, toHeight: height)
-				return icon
+				let scaled = Self.scaleAttribution(icon: icon, toHeight: height)
+				_attributionIcon = scaled
+				return scaled
 			}
 			return nil
 		}
@@ -630,8 +631,9 @@ final class TileServer: Equatable, Codable {
 		}
 
 		if let icon = UIImage(named: attributionIconString) {
-			_attributionIcon = icon
-			return icon
+			let scaled = Self.scaleAttribution(icon: icon, toHeight: height)
+			_attributionIcon = scaled
+			return scaled
 		}
 
 		print("Aerial: unsupported icon format in \(identifier): \(attributionIconString)")
@@ -664,13 +666,16 @@ final class TileServer: Equatable, Codable {
 		var url = self.url
 
 		// handle switch in URL
-		if let begin = url.range(of: "{switch:"),
-		   let end = url[begin.upperBound...].range(of: "}")
+		while let begin = url.range(of: "{switch:"),
+		      let end = url[begin.upperBound...].range(of: "}")
 		{
 			let list = url[begin.upperBound..<end.lowerBound].components(separatedBy: ",")
-			if list.count > 0 {
-				let t = list[(tileX + tileY) % list.count]
+			if !list.isEmpty {
+				let index = ((tileX + tileY) % list.count + list.count) % list.count
+				let t = list[index]
 				url.replaceSubrange(begin.lowerBound..<end.upperBound, with: t)
+			} else {
+				break
 			}
 		}
 
@@ -679,13 +684,17 @@ final class TileServer: Equatable, Codable {
 			let minXmaxY = Self.TileToWMSCoords(tileX, tileY, zoom, wmsProjection)
 			let maxXminY = Self.TileToWMSCoords(tileX + 1, tileY + 1, zoom, wmsProjection)
 			let bbox: String
+			let west = minXmaxY.x
+			let south = maxXminY.y
+			let east = maxXminY.x
+			let north = minXmaxY.y
 			if Self.epsg4326Aliases.contains(wmsProjection),
 			   url.lowercased().contains("crs={proj}")
 			{
 				// reverse lat/lon for EPSG:4326 when WMS version is 1.3 (WMS 1.1 uses srs=epsg:4326 instead
-				bbox = "\(maxXminY.y),\(minXmaxY.x),\(minXmaxY.y),\(maxXminY.x)" // lat,lon
+				bbox = "\(south),\(west),\(north),\(east)" // lat,lon
 			} else {
-				bbox = "\(minXmaxY.x),\(maxXminY.y),\(maxXminY.x),\(minXmaxY.y)" // lon,lat
+				bbox = "\(west),\(south),\(east),\(north)" // lon,lat
 			}
 
 			url = url.replacingOccurrences(of: "{width}", with: "256")
