@@ -524,6 +524,7 @@ final class MapView: UIView, UIGestureRecognizerDelegate, UIContextMenuInteracti
 			let titleIcon = value.actionTitle()
 			actionSheet.addAction(title: titleIcon.label,
 			                      image: titleIcon.image,
+			                      afterDismissal: value == .CIRCULARIZE,
 			                      handler: {
 			                      	self.editorLayer.performEdit(value)
 			                      })

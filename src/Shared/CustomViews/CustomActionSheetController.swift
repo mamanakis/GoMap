@@ -13,6 +13,7 @@ class CustomActionSheetController: UIViewController {
 		let title: String
 		let image: UIImage?
 		let isCancel: Bool
+		let afterDismissal: Bool
 		let handler: (() -> Void)?
 	}
 
@@ -33,8 +34,11 @@ class CustomActionSheetController: UIViewController {
 		fatalError("init(coder:) has not been implemented")
 	}
 
-	func addAction(title: String, image: UIImage?, isCancel: Bool = false, handler: (() -> Void)? = nil) {
-		let action = Action(title: title, image: image, isCancel: isCancel, handler: handler)
+	func addAction(title: String, image: UIImage?, isCancel: Bool = false,
+	               afterDismissal: Bool = false, handler: (() -> Void)? = nil)
+	{
+		let action = Action(title: title, image: image, isCancel: isCancel,
+		                    afterDismissal: afterDismissal, handler: handler)
 		actions.append(action)
 	}
 
@@ -197,8 +201,12 @@ class CustomActionSheetController: UIViewController {
 			button.clipsToBounds = true
 
 			button.onTap = { [weak self] _ in
-				self?.dismiss(animated: true)
-				action.handler?()
+				if action.afterDismissal {
+					self?.dismiss(animated: true, completion: action.handler)
+				} else {
+					self?.dismiss(animated: true)
+					action.handler?()
+				}
 			}
 
 			buttonsStack.addArrangedSubview(button)

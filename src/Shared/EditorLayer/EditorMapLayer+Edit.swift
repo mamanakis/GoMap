@@ -773,7 +773,7 @@ extension EditorMapLayer {
 						.CREATE_RELATION
 					]
 				} else {
-					// An open L or U can be squared without closing the way.
+					// line
 					if selectedWay.nodes.count >= 3 {
 						actionList.append(.RECTANGULARIZE)
 					}
@@ -906,11 +906,13 @@ extension EditorMapLayer {
 				}
 			case .CIRCULARIZE:
 				guard let way = selectedWay else { return }
+#if !targetEnvironment(macCatalyst)
 				if UIDevice.current.userInterfaceIdiom == .phone {
-					let circle = try mapData.canCircularizeWayAutomatically(way)
+					let circle = try mapData.canCircularizeWay(way)
 					circle()
-					break // refresh the editor through the normal synchronous edit path
+					break // use the normal editor refresh below
 				}
+#endif
 				let counts = [3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32]
 				// Validate that the way can be circularized at all (using max node count)
 				_ = try mapData.canCircularizeWay(way, nodeCount: counts.last!)
@@ -920,14 +922,8 @@ extension EditorMapLayer {
 					title: NSLocalizedString("Make Circular", comment: ""),
 					message: NSLocalizedString("How many nodes?", comment: "Ask the user the number of nodes to use"),
 					preferredStyle: .actionSheet)
-				let defaultCount: Int
-				if isAlreadyCircular, counts.contains(doubledCount) {
-					defaultCount = doubledCount
-				} else {
-					defaultCount = counts.contains(20) ? 20 : counts.first!
-				}
 				for count in counts {
-					let prefix = count == defaultCount ? "✓ " : "\u{2007} "
+					let prefix = count == 20 ? "✓ " : "\u{2007} "
 					let title = prefix + String.localizedStringWithFormat("%d", count)
 					sheet.addAction(UIAlertAction(title: title, style: .default, handler: { [self] _ in
 						do {
