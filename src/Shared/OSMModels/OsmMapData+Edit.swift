@@ -274,8 +274,148 @@ extension OsmMapData {
 		return sum
 	}
 
+	private func canOrthogonalizeOpenWay(_ way: OsmWay) -> EditAction {
+		let nodes = way.nodes
+		guard nodes.count >= 3, Set(nodes.map(\.ident)).count == nodes.count else { return {} }
+		let origin = OSMPoint(x: nodes[0].latLon.lon, y: lat2latp(nodes[0].latLon.lat))
+		let points = nodes.map { Sub(OSMPoint(x: $0.latLon.lon, y: lat2latp($0.latLon.lat)), origin) }
+		guard points.allSatisfy({ abs($0.x) < 180 && $0.y.isFinite }) else { return {} }
+		let n = points.count
+		func prev(_ i: Int) -> Int { (i + n - 1) % n }
+		func next(_ i: Int) -> Int { (i + 1) % n }
+		// Edge n-1 is imaginary; it is used for angles/constraints, never written to the way.
+		let edges = points.indices.map { Sub(points[next($0)], points[$0]) }
+		let lengths = edges.map(Mag)
+		guard lengths.allSatisfy({ $0 > 0 }) else { return {} }
+		func cornerDot(_ i: Int, _ edges: [OSMPoint]) -> Double {
+			return Dot(edges[prev(i)].unitVector(), edges[i].unitVector())
+		}
+		let threshold = sin(12 * Double.pi / 180)
+		let targets = points.indices.map {
+			(n > 3 || $0 == 1) && abs(cornerDot($0, edges)) <= threshold
+		}
+		guard targets.contains(true) else { return {} }
+		let pinned = nodes.map { $0.wayCount > 1 || !$0.tags.isEmpty || !$0.parentRelations.isEmpty }
+		var candidate = points
+		if n == 3 {
+			guard !pinned[1] else { return {} }
+			// Closest point on the circle with the fixed endpoints as its diameter (Thales' theorem).
+			let center = Mult(Add(points[0], points[2]), 0.5)
+			let ray = Sub(points[1], center)
+			guard Mag(ray) > 0 else { return {} }
+			candidate[1] = Add(center, Mult(ray.unitVector(), 0.5 * lengths[2]))
+		} else {
+			guard let squared = Self.squareOpenCorners(points, edges: edges, targets: targets, pinned: pinned)
+			else { return {} }
+			candidate = squared
+		}
+
+		let squaredEdges = points.indices.map { Sub(candidate[next($0)], candidate[$0]) }
+		for i in points.indices {
+			// Avoid collapsed/reversed segments or a solution requiring a large jump.
+			guard Dot(edges[i], squaredEdges[i]) > 0,
+			      Mag(Sub(candidate[i], points[i])) <= 0.35 * min(lengths[prev(i)], lengths[i]),
+			      !targets[i] || abs(cornerDot(i, squaredEdges)) < 1e-6
+			else { return {} }
+		}
+		// Adjacent real edges may meet at their shared node, but may not double back over each other.
+		for i in 1..<(n - 1) where cornerDot(i, squaredEdges) <= -1 + 1e-10 { return {} }
+		for i in 0..<(n - 2) {
+			let a = candidate[i], b = candidate[i + 1]
+			for j in (i + 2)..<(n - 1) {
+				let c = candidate[j], d = candidate[j + 1]
+				guard max(a.x, b.x) >= min(c.x, d.x), max(c.x, d.x) >= min(a.x, b.x),
+				      max(a.y, b.y) >= min(c.y, d.y), max(c.y, d.y) >= min(a.y, b.y)
+				else { continue }
+				// Also catch collinear touches, which LineSegmentsIntersect does not report.
+				let epsilon = 1e-12
+				if LineSegmentsIntersect(a, b, c, d) ||
+					a.distanceToLineSegment(c, d) <= epsilon || b.distanceToLineSegment(c, d) <= epsilon ||
+					c.distanceToLineSegment(a, b) <= epsilon || d.distanceToLineSegment(a, b) <= epsilon
+				{
+					return {}
+				}
+			}
+		}
+
+		var moves: [(OsmNode, LatLon)] = []
+		for i in nodes.indices where Mag(Sub(candidate[i], points[i])) > 1e-12 {
+			let p = Add(candidate[i], origin)
+			guard abs(p.x) <= 180 else { return {} }
+			moves.append((nodes[i], LatLon(x: p.x, y: latp2lat(p.y))))
+		}
+		guard !moves.isEmpty else { return {} }
+		return { [self] in
+			beginUndoGrouping()
+			defer { endUndoGrouping() }
+			registerUndoCommentString(NSLocalizedString("Make Rectangular", comment: ""))
+			for (node, location) in moves { setLatLon(location, forNode: node) }
+		}
+	}
+
+	private static func squareOpenCorners(_ points: [OSMPoint], edges: [OSMPoint],
+	                                      targets: [Bool], pinned: [Bool]) -> [OSMPoint]?
+	{
+		let n = points.count
+		func prev(_ i: Int) -> Int { (i + n - 1) % n }
+		func next(_ i: Int) -> Int { (i + 1) % n }
+		var runs: [[Int]] = []
+		if targets.allSatisfy({ $0 }) {
+			guard n.isMultiple(of: 2) else { return nil }
+			runs = [Array(points.indices)]
+		} else {
+			// A run consists of edges linked by targeted corners. Do not constrain
+			// the angle at an unrelated bend; if two runs meet there, hold it fixed.
+			for i in points.indices where !targets[i] && targets[next(i)] {
+				var run = [i]
+				var j = next(i)
+				while targets[j] {
+					run.append(j)
+					j = next(j)
+				}
+				runs.append(run)
+			}
+		}
+		let fixed = points.indices.map { pinned[$0] || (!targets[$0] && targets[prev($0)] && targets[next($0)]) }
+		var result = points
+		for run in runs {
+			// Edges alternate axes. For a given axis, each edge's two coordinates
+			// normal to it must agree; use their average, or the pinned coordinate.
+			// Fit the orientation that minimizes that total squared displacement.
+			var c = 0.0, s = 0.0
+			var forcedAxis: OSMPoint?
+			for (offset, i) in run.enumerated() {
+				let edge = edges[i]
+				let v = offset.isMultiple(of: 2) ? edge : OSMPoint(x: edge.y, y: -edge.x)
+				if fixed[i], fixed[next(i)] {
+					forcedAxis = v.unitVector() // other fixed pairs are checked below
+				} else {
+					let weight = fixed[i] || fixed[next(i)] ? 1.0 : 0.5
+					c += weight * (v.x * v.x - v.y * v.y)
+					s += weight * 2 * v.x * v.y
+				}
+			}
+			let angle = atan2(s, c) / 2
+			let axis = forcedAxis ?? OSMPoint(x: cos(angle), y: sin(angle))
+			for (offset, i) in run.enumerated() {
+				let j = next(i)
+				let normal = offset.isMultiple(of: 2) ? OSMPoint(x: -axis.y, y: axis.x) : axis
+				let gap = Dot(edges[i], normal)
+				if fixed[i], fixed[j] {
+					guard abs(gap) <= 1e-7 * Mag(edges[i]) else { return nil }
+				} else {
+					if !fixed[i] { result[i] = Add(result[i], Mult(normal, gap * (fixed[j] ? 1 : 0.5))) }
+					if !fixed[j] { result[j] = Sub(result[j], Mult(normal, gap * (fixed[i] ? 1 : 0.5))) }
+				}
+			}
+		}
+		return result
+	}
+
 	func canOrthogonalizeWay(_ way: OsmWay) throws -> EditAction {
-		// needs a closed way to work properly.
+		if !way.isClosed(), way.nodes.count >= 3 {
+			return canOrthogonalizeOpenWay(way)
+		}
 		if !(way.isWay() != nil) || !way.isClosed() || way.nodes.count < 5 {
 			throw EditError.text(NSLocalizedString("Requires a closed way with at least 4 nodes", comment: ""))
 		}
@@ -1411,6 +1551,181 @@ extension OsmMapData {
 
 	// MARK: canCircularizeWay
 
+	private static let maxRingNodes = 1999 // the closing reference also counts toward the 2000 limit
+
+	private struct RoundRing {
+		let center: OSMPoint
+		let radius: Double
+		let direction: Double
+		let start: Double
+		let angles: [Double] // increasing offsets from the first node, in the way's direction
+
+		// Use all nodes in a centered least-squares fit, not three index-dependent samples.
+		static func fit(_ points: [OSMPoint]) -> RoundRing? {
+			let count = Double(points.count)
+			let origin = Mult(points.reduce(.zero, Add), 1 / count)
+			let local = points.map { Sub($0, origin) }
+			var xx = 0.0, xy = 0.0, yy = 0.0, xr = 0.0, yr = 0.0
+			for p in local {
+				let rr = MagSquared(p)
+				xx += p.x * p.x
+				xy += p.x * p.y
+				yy += p.y * p.y
+				xr += p.x * rr
+				yr += p.y * rr
+			}
+			let det = xx * yy - xy * xy
+			guard det > 1e-12 * pow(xx + yy, 2) else { return nil }
+			let offset = OSMPoint(x: (yy * xr - xy * yr) / (2 * det),
+			                      y: (xx * yr - xy * xr) / (2 * det))
+			let vectors = local.map { Sub($0, offset) }
+			let distances = vectors.map(Mag)
+			let radius = distances.reduce(0, +) / count
+			guard radius.isFinite, radius > 0,
+			      distances.allSatisfy({ abs($0 - radius) <= 0.01 * radius })
+			else { return nil }
+
+			let gaps = vectors.indices.map { i -> Double in
+				let a = vectors[i], b = vectors[(i + 1) % vectors.count]
+				return atan2(CrossMag(a, b), Dot(a, b))
+			}
+			let direction = gaps.reduce(0, +) > 0 ? 1.0 : -1.0
+			var angle = 0.0
+			var angles: [Double] = []
+			for gap in gaps {
+				// A radially round but unsafe ring (backtracking, coincident nodes, or more
+				// than one winding) must not go through the legacy reshaping path either.
+				guard gap * direction > 1e-10, abs(gap) < .pi - 1e-10 else { break }
+				angles.append(angle)
+				angle += gap * direction
+			}
+			if angles.count != points.count || abs(angle - 2 * .pi) > 1e-8 {
+				angles.removeAll()
+			}
+			return RoundRing(center: Add(origin, offset), radius: radius, direction: direction,
+			                 start: atan2(vectors[0].y, vectors[0].x), angles: angles)
+		}
+
+		func point(at angle: Double) -> OSMPoint {
+			let bearing = start + direction * angle
+			return Add(center, OSMPoint(x: radius * cos(bearing), y: radius * sin(bearing)))
+		}
+	}
+
+	private static func groundRadius(_ radius: Double, at latitude: Double) -> Double {
+		// The fitting unit is a Mercator degree, not a ground meter.
+		return radius * EarthRadius * (.pi / 180) * cos(latitude * .pi / 180)
+	}
+
+	private static func initialRingCount(radius: Double) -> Int {
+		let maxEven = maxRingNodes - 1
+		return Int(min(Double(maxEven), max(6, 2 * ceil(3 * sqrt(radius) - 1e-8))))
+	}
+
+	private func circleSharedEdges(of way: OsmWay, nodes: [OsmNode], shared: [Bool]) -> Set<Int> {
+		let count = nodes.count
+		guard nodes.indices.contains(where: { shared[$0] && shared[($0 + 1) % count] }) else { return [] }
+		let indices = Dictionary(uniqueKeysWithValues: nodes.indices.filter { shared[$0] }.map { (nodes[$0].ident, $0) })
+		var sharedEdges: Set<Int> = []
+		for other in ways.values where other !== way && !other.deleted {
+			for (a, b) in zip(other.nodes, other.nodes.dropFirst()) {
+				guard let i = indices[a.ident], let j = indices[b.ident] else { continue }
+				if (i + 1) % count == j { sharedEdges.insert(i) }
+				if (j + 1) % count == i { sharedEdges.insert(j) }
+			}
+		}
+		return sharedEdges
+	}
+
+	private func refineRoundWay(_ way: OsmWay, nodes: [OsmNode], points: [OSMPoint],
+	                            ring: RoundRing) -> EditAction
+	{
+		let count = nodes.count
+		let fullTurn = 2 * Double.pi
+		let meters = Self.groundRadius(ring.radius, at: latp2lat(ring.center.y))
+		guard !ring.angles.isEmpty, meters.isFinite, meters > 0 else { return {} }
+		let ceiling = max(Self.initialRingCount(radius: meters),
+		                  Int(min(Double(Self.maxRingNodes), floor(24 * sqrt(meters) + 1e-8))))
+		let target = min(2 * count, ceiling)
+		guard count < target else { return {} }
+
+		// wayCount counts references, including both occurrences of the closing node.
+		let shared = nodes.indices.map { nodes[$0].wayCount > ($0 == 0 ? 2 : 1) }
+		let anchors = nodes.indices.filter { shared[$0] || !nodes[$0].tags.isEmpty || !nodes[$0].parentRelations.isEmpty }
+		let original = ring.angles + [fullTurn]
+		let uniformStep = fullTurn / Double(count)
+		let even = nodes.indices.allSatisfy { abs(original[$0 + 1] - original[$0] - uniformStep) <= 0.05 * uniformStep }
+		var angles = original
+		var placed = points
+		if !even {
+			if anchors.isEmpty {
+				// Choose the phase that minimizes angular movement without pinning the closing node.
+				let phase = nodes.indices.reduce(0.0) { $0 + original[$1] - Double($1) * uniformStep } / Double(count)
+				for i in nodes.indices { angles[i] = phase + Double(i) * uniformStep }
+			} else {
+				for (index, lo) in anchors.enumerated() {
+					let hi = index + 1 < anchors.count ? anchors[index + 1] : anchors[0] + count
+					let end = original[hi % count] + (hi >= count ? fullTurn : 0)
+					let step = (end - original[lo]) / Double(hi - lo)
+					for j in (lo + 1)..<hi {
+						angles[j % count] = original[lo] + Double(j - lo) * step - (j >= count ? fullTurn : 0)
+					}
+				}
+			}
+			angles[count] = angles[0] + fullTurn
+			for i in nodes.indices where abs(angles[i] - original[i]) > 1e-10 {
+				placed[i] = ring.point(at: angles[i])
+			}
+		}
+
+		let sharedEdges = circleSharedEdges(of: way, nodes: nodes, shared: shared)
+
+		// Do not bisect a gap if either half would be too small relative to the
+		// requested density, or shorter than 25 cm on the ground.
+		let minGap = max(0.5 * fullTurn / Double(target), 0.25 / meters)
+		let widths = nodes.indices.map { angles[$0 + 1] - angles[$0] }
+		let eligible = nodes.indices.filter { i in
+			widths[i] >= 2 * minGap && original[i + 1] - original[i] >= 2 * minGap && !sharedEdges.contains(i)
+		}.sorted { a, b in
+			widths[a] == widths[b] ? a < b : widths[a] > widths[b]
+		}
+		var insertions: [Int: OSMPoint] = [:]
+		for i in eligible.prefix(target - count) {
+			insertions[i] = ring.point(at: angles[i] + widths[i] / 2)
+		}
+		guard !insertions.isEmpty else { return {} }
+
+		func storedPoint(_ p: OSMPoint) -> OSMPoint {
+			return OSMPoint(x: p.x, y: lat2latp(latp2lat(p.y)))
+		}
+		var candidate: [OSMPoint] = []
+		for i in nodes.indices {
+			// Redistribution may improve an already short gap but must not make it shorter.
+			guard widths[i] + 1e-10 >= min(minGap, original[i + 1] - original[i]) else { return {} }
+			candidate.append(placed[i] == points[i] ? points[i] : storedPoint(placed[i]))
+			if let point = insertions[i] { candidate.append(storedPoint(point)) }
+		}
+		// Validate the coordinates the next tap will actually read, including projection roundoff.
+		guard candidate.allSatisfy({ abs($0.x) <= 180 }) else { return {} }
+		guard let next = RoundRing.fit(candidate), !next.angles.isEmpty, next.direction == ring.direction
+		else { return {} }
+
+		return { [self] in
+			beginUndoGrouping()
+			defer { endUndoGrouping() }
+			registerUndoCommentString(NSLocalizedString("Make Circular", comment: "Edit action"))
+			for i in nodes.indices.reversed() {
+				if placed[i] != points[i] {
+					setLatLon(LatLon(x: placed[i].x, y: latp2lat(placed[i].y)), forNode: nodes[i])
+				}
+				if let p = insertions[i] {
+					addNodeUnsafe(createNode(atLocation: LatLon(x: p.x, y: latp2lat(p.y))), to: way, at: i + 1)
+				}
+			}
+		}
+	}
+
+
 	private func AverageDistanceToCenter(_ way: OsmWay, _ center: LatLon) -> Double {
 		var d: Double = 0
 		for i in 0..<(way.nodes.count - 1) {
@@ -1422,11 +1737,35 @@ extension OsmMapData {
 		return d
 	}
 
-	func canCircularizeWay(_ way: OsmWay, nodeCount: Int) throws -> EditAction {
+	/// Omit the count for automatic initial density or refinement of a round ring.
+	func canCircularizeWay(_ way: OsmWay, nodeCount requestedCount: Int? = nil) throws -> EditAction {
 		if !way.isClosed() || way.nodes.count < 4 {
 			throw EditError.text(NSLocalizedString("Requires a closed way with at least 3 nodes", comment: ""))
 		}
 		let nodes = Array(way.nodes.dropLast()) // closed ways repeat the first node at the end
+		if requestedCount == nil {
+			guard nodes.count <= Self.maxRingNodes, Set(nodes.map(\.ident)).count == nodes.count else { return {} }
+			let points = nodes.map { OSMPoint(x: $0.latLon.lon, y: lat2latp($0.latLon.lat)) }
+			guard points.allSatisfy({ abs($0.x - points[0].x) < 180 && $0.y.isFinite }) else { return {} }
+			// Sparse cyclic polygons (e.g. a rectangle) still require initial shaping.
+			if nodes.count >= 6, let ring = RoundRing.fit(points) {
+				return refineRoundWay(way, nodes: nodes, points: points, ring: ring)
+			}
+		}
+
+		// Legacy fitting and placement, also used for the automatic initial pass.
+		var center = way.centerPoint()
+		let latitude = center.lat
+		center.lat = lat2latp(latitude)
+		let radius = AverageDistanceToCenter(way, center)
+		let nodeCount: Int
+		if let requestedCount {
+			nodeCount = requestedCount
+		} else {
+			let meters = Self.groundRadius(radius, at: latitude)
+			guard meters.isFinite, meters > 0, abs(center.lon) + radius <= 180 else { return {} }
+			nodeCount = max(nodes.count, Self.initialRingCount(radius: meters))
+		}
 
 		// Nodes we're not allowed to delete. Node 0 is also pinned because it doubles
 		// as the closing node, which keeps the deletion step simple.
@@ -1439,11 +1778,6 @@ extension OsmMapData {
 				NSLocalizedString("The way has too many nodes that can't be removed.", comment: ""),
 				pinnedCount, nodeCount))
 		}
-
-		// Work in Mercator-projected coordinates so the result is round on screen.
-		var center = way.centerPoint()
-		center.lat = lat2latp(center.lat)
-		let radius = AverageDistanceToCenter(way, center)
 
 		// Compass bearing of each node from the center: north = 0, increasing clockwise.
 		let bearings = nodes.map { node in
@@ -1474,14 +1808,24 @@ extension OsmMapData {
 
 		// Too few nodes: add one at a time to whichever gap currently has the widest spacing.
 		var alloc = [Int](repeating: 0, count: keep.count)
+		var eligible = Array(gaps.indices)
+		if requestedCount == nil, nodeCount > keep.count {
+			// Automatic initial placement never removes nodes or breaks a shared edge.
+			let shared = nodes.indices.map { nodes[$0].wayCount > ($0 == 0 ? 2 : 1) }
+			let sharedEdges = circleSharedEdges(of: way, nodes: nodes, shared: shared)
+			eligible.removeAll { sharedEdges.contains(keep[$0]) }
+			guard !eligible.isEmpty else { return {} }
+		}
 		for _ in 0..<(nodeCount - keep.count) {
-			let k = gaps.indices.max {
+			let k = eligible.max {
 				gaps[$0] / Double(alloc[$0] + 1) < gaps[$1] / Double(alloc[$1] + 1)
 			}!
 			alloc[k] += 1
 		}
 
 		return { [self] in
+			beginUndoGrouping()
+			defer { endUndoGrouping() }
 			registerUndoCommentString(NSLocalizedString("Make Circular", comment: "Edit action"))
 			let step = dir * 360 / Double(nodeCount)
 			func point(atSlot slot: Int) -> LatLon {

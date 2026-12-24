@@ -774,6 +774,9 @@ extension EditorMapLayer {
 					]
 				} else {
 					// line
+					if selectedWay.nodes.count >= 3 {
+						actionList.append(.RECTANGULARIZE)
+					}
 					actionList += [.STRAIGHTEN, .REVERSE, .DUPLICATE, .CREATE_RELATION]
 				}
 			}
@@ -903,6 +906,13 @@ extension EditorMapLayer {
 				}
 			case .CIRCULARIZE:
 				guard let way = selectedWay else { return }
+#if !targetEnvironment(macCatalyst)
+				if UIDevice.current.userInterfaceIdiom == .phone {
+					let circle = try mapData.canCircularizeWay(way)
+					circle()
+					break // use the normal editor refresh below
+				}
+#endif
 				let counts = [3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32]
 				// Validate that the way can be circularized at all (using max node count)
 				_ = try mapData.canCircularizeWay(way, nodeCount: counts.last!)
