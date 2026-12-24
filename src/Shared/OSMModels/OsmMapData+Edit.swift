@@ -203,6 +203,159 @@ extension OsmMapData {
 
 	// MARK: canOrthogonalizeWay
 
+	// Protect anything that is more than an untagged shape node. The closed ring's
+	// first node is referenced twice, so check the actual other ways in that case.
+	private func keepsGeometryPosition(_ node: OsmNode, in way: OsmWay) -> Bool {
+		if !node.tags.isEmpty || !node.parentRelations.isEmpty { return true }
+		return node.wayCount > 1 && waysContaining(node).contains(where: { $0 !== way })
+	}
+
+	private func geometryPoint(_ loc: LatLon) -> OSMPoint {
+		return OSMPoint(x: loc.lon, y: lat2latp(loc.lat))
+	}
+
+	private func geometryLocation(_ point: OSMPoint) -> LatLon {
+		return LatLon(latitude: latp2lat(point.y), longitude: point.x)
+	}
+
+	private func validGeometryLocation(_ loc: LatLon) -> Bool {
+		return CLLocationCoordinate2DIsValid(CLLocationCoordinate2D(latitude: loc.lat, longitude: loc.lon))
+	}
+
+	private func geometryCross(_ a: OSMPoint, _ b: OSMPoint) -> Double {
+		return a.x * b.y - a.y * b.x
+	}
+
+	private func canOrthogonalizeOpenWay(_ way: OsmWay) throws -> EditAction {
+		let nodes = way.nodes
+		guard nodes.count >= 3 else {
+			throw EditError.text(NSLocalizedString("Requires an open way with at least 3 nodes", comment: ""))
+		}
+		guard Set(nodes.map(\.ident)).count == nodes.count else { return {} }
+
+		// Solve in local Mercator coordinates. The modulo neighbors model the
+		// missing side of a U, without ever adding that side to the map.
+		let origin = geometryPoint(nodes[0].latLon)
+		let original = nodes.map { Sub(geometryPoint($0.latLon), origin) }
+		let count = original.count
+		var points = original
+		var fixed = nodes.map { keepsGeometryPosition($0, in: way) }
+		let angleWindow = 12.0 * Double.pi / 180.0
+		let perpendicularTolerance = sin(0.1 * Double.pi / 180.0)
+		let minimumLength = 1e-12
+
+		func neighbors(_ i: Int) -> (Int, Int) {
+			return ((i + count - 1) % count, (i + 1) % count)
+		}
+
+		func corner(_ i: Int, _ p: [OSMPoint]) -> (u: OSMPoint, v: OSMPoint, lu: Double, lv: Double, dot: Double)? {
+			let (a, c) = neighbors(i)
+			let x = Sub(p[a], p[i])
+			let y = Sub(p[c], p[i])
+			let lx = hypot(x.x, x.y)
+			let ly = hypot(y.x, y.y)
+			guard lx.isFinite, ly.isFinite, lx > minimumLength, ly > minimumLength else { return nil }
+			let u = Mult(x, 1.0 / lx)
+			let v = Mult(y, 1.0 / ly)
+			return (u, v, lx, ly, Dot(u, v))
+		}
+
+		func makeAction(_ result: [OSMPoint]) -> EditAction {
+			let moved = result.indices.filter {
+				let delta = Sub(result[$0], original[$0])
+				return !fixed[$0] && hypot(delta.x, delta.y) > minimumLength
+			}
+			let locations = moved.map { geometryLocation(Add(origin, result[$0])) }
+			guard !moved.isEmpty, locations.allSatisfy({ validGeometryLocation($0) }) else { return {} }
+			return { [self] in
+				registerUndoCommentString(NSLocalizedString("Make Rectangular", comment: ""))
+				for (index, loc) in zip(moved, locations) { setLatLon(loc, forNode: nodes[index]) }
+			}
+		}
+
+		let corners = original.indices.compactMap { corner($0, original) }
+		guard corners.count == count else { return {} }
+		if count == 3 {
+			fixed[0] = true
+			fixed[2] = true
+			let dot = abs(corners[1].dot)
+			guard !fixed[1], dot <= sin(angleWindow), dot > perpendicularTolerance else { return {} }
+			// The closest right-angle vertex is on the circle with the fixed
+			// endpoints as its diameter (Thales' theorem).
+			let center = Mult(Add(original[0], original[2]), 0.5)
+			let radial = Sub(original[1], center)
+			let length = hypot(radial.x, radial.y)
+			let diameter = Sub(original[2], original[0])
+			guard length > minimumLength else { return {} }
+			points[1] = Add(center, Mult(radial, 0.5 * hypot(diameter.x, diameter.y) / length))
+			guard let result = corner(1, points), abs(result.dot) <= perpendicularTolerance else { return {} }
+			return makeAction(points)
+		}
+
+		// Only corners initially close to perpendicular are targets. For each
+		// one, project the error along the free vertices' angle gradients;
+		// dividing by their squared norms minimizes the local displacement.
+		let eligible = original.indices.filter { abs(corners[$0].dot) <= sin(angleWindow) }
+		guard !eligible.isEmpty else { return {} }
+		for _ in 0..<160 {
+			var needsWork = false
+			for i in eligible {
+				guard let geom = corner(i, points) else { return {} }
+				if abs(geom.dot) <= perpendicularTolerance { continue }
+				needsWork = true
+				let (a, c) = neighbors(i)
+				let ga = Mult(Sub(geom.v, Mult(geom.u, geom.dot)), 1.0 / geom.lu)
+				let gc = Mult(Sub(geom.u, Mult(geom.v, geom.dot)), 1.0 / geom.lv)
+				let gb = Mult(Add(ga, gc), -1.0)
+				let free = [(a, ga), (i, gb), (c, gc)].filter { !fixed[$0.0] }
+				let weight = free.reduce(0.0) { $0 + Dot($1.1, $1.1) }
+				guard weight.isFinite, weight > 0 else { return {} }
+				for (index, gradient) in free {
+					points[index] = Add(points[index], Mult(gradient, -0.65 * geom.dot / weight))
+				}
+			}
+			if !needsWork { break }
+		}
+
+		let finalCorners = points.indices.compactMap { corner($0, points) }
+		guard finalCorners.count == count,
+		      eligible.allSatisfy({ abs(finalCorners[$0].dot) <= perpendicularTolerance })
+		else { return {} }
+		let eligibleSet = Set(eligible)
+		func angle(_ dot: Double) -> Double { return acos(min(1.0, max(-1.0, dot))) }
+		for i in 1..<(count - 1) where !eligibleSet.contains(i) {
+			// An unrelated real bend may shift slightly, but don't distort it
+			// substantially just to reach the nearby right angles.
+			if abs(angle(finalCorners[i].dot) - angle(corners[i].dot)) > angleWindow { return {} }
+		}
+		for i in 0..<(count - 1) {
+			let ratio = finalCorners[i].lv / corners[i].lv
+			if ratio < 0.5 || ratio > 1.5 { return {} }
+		}
+		// Moving a free vertex must not create a self-intersection of real edges.
+		for i in 0..<(count - 2) {
+			let a = points[i]
+			let b = points[i + 1]
+			let ab = Sub(b, a)
+			for j in (i + 2)..<(count - 1) {
+				let c = points[j]
+				let d = points[j + 1]
+				if max(a.x, b.x) < min(c.x, d.x) || max(c.x, d.x) < min(a.x, b.x)
+					|| max(a.y, b.y) < min(c.y, d.y) || max(c.y, d.y) < min(a.y, b.y)
+				{ continue }
+				let cd = Sub(d, c)
+				let abc = geometryCross(ab, Sub(c, a))
+				let abd = geometryCross(ab, Sub(d, a))
+				let cda = geometryCross(cd, Sub(a, c))
+				let cdb = geometryCross(cd, Sub(b, c))
+				if min(abc, abd) <= 0, max(abc, abd) >= 0,
+				   min(cda, cdb) <= 0, max(cda, cdb) >= 0
+				{ return {} }
+			}
+		}
+		return makeAction(points)
+	}
+
 	private func filterDotProduct(_ dotp: Double) -> Double {
 		if rectoLowerThreshold > abs(dotp) || abs(dotp) > rectoUpperThreshold {
 			return dotp
@@ -275,13 +428,9 @@ extension OsmMapData {
 	}
 
 	func canOrthogonalizeWay(_ way: OsmWay) throws -> EditAction {
-		let isClosed = way.isClosed()
-		if !(way.isWay() != nil) || (isClosed ? way.nodes.count < 5 : way.nodes.count < 3) {
-			throw EditError.text(NSLocalizedString(
-				isClosed
-					? "Requires a closed way with at least 4 nodes"
-					: "Requires an open way with at least 3 nodes",
-				comment: ""))
+		if !way.isClosed() { return try canOrthogonalizeOpenWay(way) }
+		if !(way.isWay() != nil) || way.nodes.count < 5 {
+			throw EditError.text(NSLocalizedString("Requires a closed way with at least 4 nodes", comment: ""))
 		}
 
 #if false
@@ -298,39 +447,33 @@ extension OsmMapData {
 			rectoLowerThreshold = cos((90 - rectoThreshold) * .pi / 180)
 			rectoUpperThreshold = cos(rectoThreshold * .pi / 180)
 
-			// For open ways, include all nodes so wrap-around indexing forms a virtual closing edge.
-			var points = (isClosed ? Array(way.nodes.dropLast()) : way.nodes).map({
+			var points = way.nodes.dropLast().map({
 				OSMPoint(x: $0.latLon.lon, y: lat2latp($0.latLon.lat))
 			})
 
 			let epsilon = 1e-4
 
 			if points.count == 3 {
-				// Pin the two endpoints (0 and 2) and move only the middle vertex (1).
-				let corner = 1
-				let originalPoint = points[corner]
+				var score = 0.0
+				var corner = 0
+				var dotp = 1.0
 
 				for _ in 0..<1000 {
-					var tempCorner = corner
-					var dotp = 1.0
-					let motion = calcMotion(points[corner], corner, points, &tempCorner, &dotp)
-					if motion.x.isNaN || motion.y.isNaN || (motion.x == 0 && motion.y == 0) {
-						break
+					let motions = points.indices.map {
+						calcMotion(points[$0], $0, points, &corner, &dotp)
 					}
-					points[corner] = Add(points[corner], motion)
-					let score = abs(filterDotProduct(normalizedDotProduct(corner, points)))
+					points[corner] = Add(points[corner], motions[corner])
+					score = dotp
 					if score < epsilon {
 						break
 					}
 				}
 
 				// apply new position
-				if !(points[corner] == originalPoint) {
-					let node = way.nodes[corner]
-					let latLon = LatLon(x: points[corner].x,
-					                    y: latp2lat(points[corner].y))
-					setLatLon(latLon, forNode: node)
-				}
+				let node = way.nodes[corner]
+				let latLon = LatLon(x: points[corner].x,
+				                    y: latp2lat(points[corner].y))
+				setLatLon(latLon, forNode: node)
 			} else {
 				let originalPoints = points
 				var bestScore = 1e9
@@ -372,9 +515,6 @@ extension OsmMapData {
 				// remove empty nodes on straight sections
 				// * deleting nodes that are referenced by non-downloaded ways could case data loss
 				for i in points.indices.reversed() {
-					if !isClosed, i == 0 || i == points.count - 1 {
-						continue
-					}
 					let node = way.nodes[i]
 
 					if node.wayCount > 1 || node.parentRelations.count > 0 || node.hasInterestingTags() {
@@ -1423,6 +1563,193 @@ extension OsmMapData {
 	}
 
 	// MARK: canCircularizeWay
+
+	// The closing reference counts toward the 2,000-node way limit.
+	private var maximumCircularWayVertices: Int { return 1999 }
+
+	private func geometryDistance(_ a: LatLon, _ b: LatLon) -> Double {
+		guard validGeometryLocation(a), validGeometryLocation(b) else { return .nan }
+		return CLLocation(latitude: a.lat, longitude: a.lon)
+			.distance(from: CLLocation(latitude: b.lat, longitude: b.lon))
+	}
+
+	private func circularRadiusInMeters(_ center: OSMPoint, _ radius: Double) -> Double {
+		return geometryDistance(geometryLocation(center),
+		                        geometryLocation(OSMPoint(x: center.x, y: center.y + radius)))
+	}
+
+	private func automaticCircleCount(_ radiusMeters: Double) -> Int {
+		// JOSM's density: 6 * sqrt(radius in metres), rounded up to an even count.
+		let even = 2.0 * ceil(3.0 * sqrt(radiusMeters) - 1e-8)
+		return min(maximumCircularWayVertices, max(6, Int(min(even, Double(maximumCircularWayVertices)))))
+	}
+
+	private struct ExistingCircle {
+		let center: OSMPoint
+		let radius: Double
+		let angles: [Double]
+		let advances: [Double]
+		let direction: Double
+	}
+
+	private func existingCircle(_ nodes: [OsmNode]) -> ExistingCircle? {
+		// Treat triangles, rectangles and other very sparse outlines as inputs
+		// to the original tool, not as circles awaiting refinement.
+		guard nodes.count >= 6 else { return nil }
+		let origin = geometryPoint(nodes[0].latLon)
+		let points = nodes.map { Sub(geometryPoint($0.latLon), origin) }
+		// A well-separated triple defines the circle even with uneven sampling.
+		// Work relative to the first point to avoid loss of precision at small radii.
+		guard let a = points.max(by: { Dot($0, $0) < Dot($1, $1) }),
+		      let b = points.max(by: { abs(geometryCross(a, $0)) < abs(geometryCross(a, $1)) })
+		else { return nil }
+		let aa = Dot(a, a)
+		let bb = Dot(b, b)
+		let d = 2.0 * geometryCross(a, b)
+		guard aa.isFinite, aa > 0, d.isFinite, abs(d) > aa * 1e-6 else { return nil }
+		let localCenter = OSMPoint(x: (aa * b.y - bb * a.y) / d,
+		                           y: (a.x * bb - b.x * aa) / d)
+		let radius = hypot(localCenter.x, localCenter.y)
+		guard radius.isFinite, radius > 0 else { return nil }
+		let spokes = points.map { Sub($0, localCenter) }
+		guard spokes.allSatisfy({ abs(hypot($0.x, $0.y) - radius) <= radius * 0.01 }) else { return nil }
+		let sweeps = spokes.indices.map { i -> Double in
+			let a = spokes[i]
+			let b = spokes[(i + 1) % spokes.count]
+			return atan2(geometryCross(a, b), Dot(a, b))
+		}
+		let total = sweeps.reduce(0.0, +)
+		let dir = total > 0 ? 1.0 : -1.0
+		let advances = sweeps.map { $0 * dir }
+		guard abs(abs(total) - 2.0 * Double.pi) < 1e-6,
+		      advances.allSatisfy({ $0 > 1e-9 && $0 < Double.pi - 1e-9 })
+		else { return nil }
+		return ExistingCircle(center: Add(origin, localCenter), radius: radius,
+		                      angles: spokes.map { atan2($0.y, $0.x) }, advances: advances, direction: dir)
+	}
+
+	func canCircularizeWayAutomatically(_ way: OsmWay) throws -> EditAction {
+		guard way.isClosed(), way.nodes.count >= 4 else {
+			throw EditError.text(NSLocalizedString("Requires a closed way with at least 3 nodes", comment: ""))
+		}
+		let nodes = Array(way.nodes.dropLast())
+		guard nodes.count <= maximumCircularWayVertices else { return {} }
+		guard let circle = existingCircle(nodes) else {
+			// Retain the original fitting and slot placement on the first pass;
+			// change only the automatically chosen count, never thinning a way.
+			var center = way.centerPoint()
+			center.lat = lat2latp(center.lat)
+			let radius = AverageDistanceToCenter(way, center)
+			let meters = circularRadiusInMeters(OSMPoint(x: center.lon, y: center.lat), radius)
+			guard meters.isFinite, meters > 0 else { return {} }
+			return try canCircularizeWay(way, nodeCount: max(nodes.count, automaticCircleCount(meters)))
+		}
+
+		let meters = circularRadiusInMeters(circle.center, circle.radius)
+		guard meters.isFinite, meters > 0 else { return {} }
+		let radiusCeiling = Int(min(Double(maximumCircularWayVertices), floor(24.0 * sqrt(meters) + 1e-8)))
+		let ceiling = max(automaticCircleCount(meters), radiusCeiling)
+		let budget = min(nodes.count, ceiling - nodes.count)
+		guard budget > 0 else { return {} }
+		return addCircularDetail(to: way, nodes: nodes, circle: circle, budget: budget)
+	}
+
+	private func addCircularDetail(to way: OsmWay, nodes: [OsmNode], circle: ExistingCircle,
+	                               budget: Int) -> EditAction
+	{
+		let count = nodes.count
+		let original = nodes.map(\.latLon)
+		let minimumSpacing = 0.25 // metres; leave closely spaced geometry alone
+		func spaced(_ a: LatLon, _ b: LatLon) -> Bool {
+			return geometryDistance(a, b) >= minimumSpacing
+		}
+		func atAngle(_ angle: Double) -> LatLon {
+			return geometryLocation(OSMPoint(x: circle.center.x + cos(angle) * circle.radius,
+			                                 y: circle.center.y + sin(angle) * circle.radius))
+		}
+		func isSharedEdge(_ i: Int) -> Bool {
+			let a = nodes[i]
+			let b = nodes[(i + 1) % count]
+			guard a.wayCount > 1, b.wayCount > 1 else { return false }
+			return waysContaining(a).contains { other in
+				guard other !== way else { return false }
+				return zip(other.nodes, other.nodes.dropFirst()).contains { edge in
+					return (edge.0 === a && edge.1 === b) || (edge.0 === b && edge.1 === a)
+				}
+			}
+		}
+
+		let widestFirst = nodes.indices.sorted { a, b in
+			let x = circle.advances[a]
+			let y = circle.advances[b]
+			return x == y ? a < b : x > y
+		}
+		var inserts: [Int: LatLon] = [:]
+		for i in widestFirst {
+			if inserts.count == budget { break }
+			let mid = atAngle(circle.angles[i] + circle.direction * circle.advances[i] / 2.0)
+			if spaced(original[i], mid), spaced(mid, original[(i + 1) % count]), !isSharedEdge(i) {
+				inserts[i] = mid
+			}
+		}
+		guard !inserts.isEmpty else { return {} }
+
+		var anchors = nodes.indices.filter { keepsGeometryPosition(nodes[$0], in: way) }
+		if anchors.isEmpty { anchors = [0] } // keep the original phase if there are no anchors
+		var moves: [Int: LatLon] = [:]
+		for (ordinal, start) in anchors.enumerated() {
+			let nextAnchor = anchors[(ordinal + 1) % anchors.count]
+			let end = nextAnchor > start ? nextAnchor : nextAnchor + count
+			let edges = (start..<end).map { $0 % count }
+			let span = edges.reduce(0.0) { $0 + circle.advances[$1] }
+			let added = edges.filter { inserts[$0] != nil }.count
+			let mean = span / Double(edges.count)
+			// In an evenly spaced arc even a partial fill must not move old nodes.
+			guard added > 0, edges.contains(where: { abs(circle.advances[$0] - mean) > mean * 0.01 }) else { continue }
+			let step = circle.direction * span / Double(edges.count + added)
+			var slot = 1
+			var previous = original[start]
+			var arcMoves: [Int: LatLon] = [:]
+			var arcInserts: [Int: LatLon] = [:]
+			var safeSpacing = true
+			for (offset, i) in edges.enumerated() {
+				if inserts[i] != nil {
+					let loc = atAngle(circle.angles[start] + Double(slot) * step)
+					safeSpacing = safeSpacing && spaced(previous, loc)
+					previous = loc
+					arcInserts[i] = loc
+					slot += 1
+				}
+				if offset + 1 < edges.count {
+					let loc = atAngle(circle.angles[start] + Double(slot) * step)
+					safeSpacing = safeSpacing && spaced(previous, loc)
+					previous = loc
+					arcMoves[(i + 1) % count] = loc
+					slot += 1
+				}
+			}
+			// If equal spacing would crowd nodes, keep the eligible midpoints
+			// from the original plan and don't move existing nodes on this arc.
+			if safeSpacing, spaced(previous, original[nextAnchor]) {
+				for (i, loc) in arcMoves { moves[i] = loc }
+				for (i, loc) in arcInserts { inserts[i] = loc }
+			}
+		}
+
+		return { [self] in
+			registerUndoCommentString(NSLocalizedString("Add Detail to Circle", comment: "Edit action"))
+			for i in moves.keys.sorted() {
+				if let loc = moves[i], loc.lat != original[i].lat || loc.lon != original[i].lon {
+					setLatLon(loc, forNode: nodes[i])
+				}
+			}
+			for i in inserts.keys.sorted(by: >) {
+				if let loc = inserts[i] {
+					addNodeUnsafe(createNode(atLocation: loc), to: way, at: i + 1)
+				}
+			}
+		}
+	}
 
 	private func AverageDistanceToCenter(_ way: OsmWay, _ center: LatLon) -> Double {
 		var d: Double = 0
