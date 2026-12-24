@@ -1411,22 +1411,65 @@ extension OsmMapData {
 
 	// MARK: canCircularizeWay
 
-	private func AverageDistanceToCenter(_ way: OsmWay, _ center: LatLon) -> Double {
+	private func AverageDistanceToCenter(_ nodes: [OsmNode], _ center: LatLon) -> Double {
 		var d: Double = 0
-		for i in 0..<(way.nodes.count - 1) {
-			let n = way.nodes[i]
+		for n in nodes {
 			d += hypot(n.latLon.lon - center.lon,
 			           lat2latp(n.latLon.lat) - center.lat)
 		}
-		d /= Double(way.nodes.count - 1)
+		d /= Double(nodes.count)
 		return d
+	}
+
+	private func deduplicatedNodes(for way: OsmWay) -> (unique: [OsmNode], duplicateIndices: [Int]) {
+		var seen = Set<OsmIdentifier>()
+		var unique: [OsmNode] = []
+		var duplicateIndices: [Int] = []
+		for (i, node) in way.nodes.dropLast().enumerated() {
+			if seen.insert(node.ident).inserted {
+				unique.append(node)
+			} else {
+				duplicateIndices.append(i)
+			}
+		}
+		return (unique, duplicateIndices)
+	}
+
+	func minimumCircularizeNodeCount(for way: OsmWay) -> Int {
+		guard way.isClosed(), way.nodes.count >= 4 else {
+			return 6
+		}
+		let (nodes, _) = deduplicatedNodes(for: way)
+		guard nodes.count >= 3 else {
+			return 6
+		}
+		let centerLatLon = way.centerPoint()
+		let center = LatLon(latitude: lat2latp(centerLatLon.lat), longitude: centerLatLon.lon)
+		let radius = AverageDistanceToCenter(nodes, center)
+		let radiusMeters = GreatCircleDistance(
+			centerLatLon,
+			LatLon(latitude: latp2lat(center.lat + radius), longitude: center.lon))
+		return max(6, Int(ceil(6.0 * sqrt(radiusMeters))))
 	}
 
 	func canCircularizeWay(_ way: OsmWay, nodeCount: Int) throws -> EditAction {
 		if !way.isClosed() || way.nodes.count < 4 {
 			throw EditError.text(NSLocalizedString("Requires a closed way with at least 3 nodes", comment: ""))
 		}
-		let nodes = Array(way.nodes.dropLast()) // closed ways repeat the first node at the end
+		let (nodes, duplicateIndices) = deduplicatedNodes(for: way)
+		if nodes.count < 3 {
+			throw EditError.text(NSLocalizedString("Requires a closed way with at least 3 nodes", comment: ""))
+		}
+
+		// Work in Mercator-projected coordinates so the result is round on screen.
+		let centerLatLon = way.centerPoint()
+		let center = LatLon(latitude: lat2latp(centerLatLon.lat), longitude: centerLatLon.lon)
+		let radius = AverageDistanceToCenter(nodes, center)
+		let radiusMeters = GreatCircleDistance(
+			centerLatLon,
+			LatLon(latitude: latp2lat(center.lat + radius), longitude: center.lon))
+		let minNodeCount = max(6, Int(ceil(6.0 * sqrt(radiusMeters))))
+		let nodeCount = max(nodeCount, minNodeCount)
 
 		// Nodes we're not allowed to delete. Node 0 is also pinned because it doubles
 		// as the closing node, which keeps the deletion step simple.
@@ -1439,11 +1482,6 @@ extension OsmMapData {
 				NSLocalizedString("The way has too many nodes that can't be removed.", comment: ""),
 				pinnedCount, nodeCount))
 		}
-
-		// Work in Mercator-projected coordinates so the result is round on screen.
-		var center = way.centerPoint()
-		center.lat = lat2latp(center.lat)
-		let radius = AverageDistanceToCenter(way, center)
 
 		// Compass bearing of each node from the center: north = 0, increasing clockwise.
 		let bearings = nodes.map { node in
@@ -1483,6 +1521,10 @@ extension OsmMapData {
 
 		return { [self] in
 			registerUndoCommentString(NSLocalizedString("Make Circular", comment: "Edit action"))
+			// Remove any repeated node references first so every slot maps to a distinct node.
+			for dupIndex in duplicateIndices.reversed() {
+				undoManager.apply(.removeNode(way, index: dupIndex))
+			}
 			let step = dir * 360 / Double(nodeCount)
 			func point(atSlot slot: Int) -> LatLon {
 				let b = (bearings[0] + Double(slot) * step) * .pi / 180
