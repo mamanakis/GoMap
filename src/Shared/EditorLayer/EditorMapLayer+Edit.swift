@@ -906,7 +906,19 @@ extension EditorMapLayer {
 				}
 			case .CIRCULARIZE:
 				guard let way = selectedWay else { return }
-				let counts = [3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32]
+				let minCount = mapData.minimumCircularizeNodeCount(for: way)
+				let isAlreadyCircular = mapData.isWayCircular(way)
+				let currentUniqueCount = Set(way.nodes.dropLast().map(\.ident)).count
+				let doubledCount = min(1999, currentUniqueCount * 2)
+				let standardCounts = [6, 8, 10, 12, 16, 20, 24, 32]
+				var counts = standardCounts.filter { $0 >= minCount }
+				if !counts.contains(minCount) {
+					counts.insert(minCount, at: 0)
+				}
+				if isAlreadyCircular, doubledCount >= minCount, !counts.contains(doubledCount) {
+					counts.append(doubledCount)
+					counts.sort()
+				}
 				// Validate that the way can be circularized at all (using max node count)
 				_ = try mapData.canCircularizeWay(way, nodeCount: counts.last!)
 				// Present a menu to choose node count
@@ -915,8 +927,14 @@ extension EditorMapLayer {
 					title: NSLocalizedString("Make Circular", comment: ""),
 					message: NSLocalizedString("How many nodes?", comment: "Ask the user the number of nodes to use"),
 					preferredStyle: .actionSheet)
+				let defaultCount: Int
+				if isAlreadyCircular, counts.contains(doubledCount) {
+					defaultCount = doubledCount
+				} else {
+					defaultCount = counts.contains(20) ? 20 : counts.first!
+				}
 				for count in counts {
-					let prefix = count == 20 ? "✓ " : "\u{2007} "
+					let prefix = count == defaultCount ? "✓ " : "\u{2007} "
 					let title = prefix + String.localizedStringWithFormat("%d", count)
 					sheet.addAction(UIAlertAction(title: title, style: .default, handler: { [self] _ in
 						do {

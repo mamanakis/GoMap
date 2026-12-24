@@ -1424,99 +1424,501 @@ extension OsmMapData {
 
 	// MARK: canCircularizeWay
 
-	private func AverageDistanceToCenter(_ way: OsmWay, _ center: LatLon) -> Double {
-		var d: Double = 0
-		for i in 0..<(way.nodes.count - 1) {
-			let n = way.nodes[i]
-			d += hypot(n.latLon.lon - center.lon,
-			           lat2latp(n.latLon.lat) - center.lat)
+	private struct CircularizeGeometry {
+		let uniqueNodes: [OsmNode]
+		let center: OSMPoint
+		let radius: Double
+		let dir: Double
+		let minNodeCount: Int
+		let isAlreadyCircular: Bool
+	}
+
+	private static func mercatorPoint(for node: OsmNode) -> OSMPoint {
+		OSMPoint(x: node.latLon.lon, y: lat2latp(node.latLon.lat))
+	}
+
+	private static func latLon(forMercator pt: OSMPoint) -> LatLon {
+		LatLon(latitude: latp2lat(pt.y), longitude: pt.x)
+	}
+
+	private static func compassBearing(from center: OSMPoint, to pt: OSMPoint) -> Double {
+		var b = atan2(pt.x - center.x, pt.y - center.y) * 180.0 / .pi
+		if b < 0 { b += 360.0 }
+		return b
+	}
+
+	private static func angularOffset(from ref: Double, to bearing: Double, dir: Double) -> Double {
+		let raw = (bearing - ref) * dir
+		let mod = raw.truncatingRemainder(dividingBy: 360.0)
+		return mod < 0 ? mod + 360.0 : mod
+	}
+
+	private static func circumcircle(of p0: OSMPoint, _ p1: OSMPoint, _ p2: OSMPoint) -> (center: OSMPoint, radius: Double)? {
+		let d = 2.0 * (p0.x * (p1.y - p2.y) + p1.x * (p2.y - p0.y) + p2.x * (p0.y - p1.y))
+		guard abs(d) > 1e-18 else { return nil }
+		let a2 = p0.x * p0.x + p0.y * p0.y
+		let b2 = p1.x * p1.x + p1.y * p1.y
+		let c2 = p2.x * p2.x + p2.y * p2.y
+		let ux = (a2 * (p1.y - p2.y) + b2 * (p2.y - p0.y) + c2 * (p0.y - p1.y)) / d
+		let uy = (a2 * (p2.x - p1.x) + b2 * (p0.x - p2.x) + c2 * (p1.x - p0.x)) / d
+		let center = OSMPoint(x: ux, y: uy)
+		let radius = hypot(p0.x - ux, p0.y - uy)
+		let maxSide = max(hypot(p1.x - p0.x, p1.y - p0.y),
+		                  max(hypot(p2.x - p1.x, p2.y - p1.y),
+		                      hypot(p0.x - p2.x, p0.y - p2.y)))
+		guard radius.isFinite, radius > 0, maxSide > 0, radius <= 5.0 * maxSide else {
+			return nil
 		}
-		d /= Double(way.nodes.count - 1)
-		return d
+		return (center, radius)
+	}
+
+	/// Intersects the ray from `origin` through `target` with the circle `(center, radius)`,
+	/// returning the forward intersection point closest to `target`.
+	private static func intersectRayWithCircle(
+		from origin: OSMPoint,
+		through target: OSMPoint,
+		center: OSMPoint,
+		radius: Double
+	) -> OSMPoint? {
+		let dx = target.x - origin.x
+		let dy = target.y - origin.y
+		let segLen = hypot(dx, dy)
+		guard segLen > 1e-12 else { return nil }
+		let ux = dx / segLen
+		let uy = dy / segLen
+		let fx = origin.x - center.x
+		let fy = origin.y - center.y
+		let halfB = fx * ux + fy * uy
+		let c = fx * fx + fy * fy - radius * radius
+		let disc = halfB * halfB - c
+		guard disc >= 0 else { return nil }
+		let sqrtDisc = sqrt(disc)
+		let candidates = [-halfB - sqrtDisc, -halfB + sqrtDisc].filter { $0 > 1e-12 }
+		guard let bestT = candidates.min(by: { abs($0 - segLen) < abs($1 - segLen) }) else {
+			return nil
+		}
+		let hit = OSMPoint(x: origin.x + bestT * ux, y: origin.y + bestT * uy)
+		guard hypot(hit.x - target.x, hit.y - target.y) <= 1.5 * radius else {
+			return nil
+		}
+		return hit
+	}
+
+	private static func radialProjection(of pt: OSMPoint, onto center: OSMPoint, radius: Double) -> OSMPoint {
+		let dx = pt.x - center.x
+		let dy = pt.y - center.y
+		let len = hypot(dx, dy)
+		guard len > 1e-15 else {
+			return OSMPoint(x: center.x, y: center.y + radius)
+		}
+		return OSMPoint(x: center.x + dx / len * radius, y: center.y + dy / len * radius)
+	}
+
+	private func deduplicatedNodes(for way: OsmWay) -> [OsmNode] {
+		var seen = Set<OsmIdentifier>()
+		var unique: [OsmNode] = []
+		for node in way.nodes.dropLast() {
+			if seen.insert(node.ident).inserted {
+				unique.append(node)
+			}
+		}
+		return unique
+	}
+
+	private func circularizeGeometry(for way: OsmWay) -> CircularizeGeometry? {
+		guard way.isClosed(), way.nodes.count >= 4 else {
+			return nil
+		}
+		let nodes = deduplicatedNodes(for: way)
+		guard nodes.count >= 3 else {
+			return nil
+		}
+		let points = nodes.map(Self.mercatorPoint(for:))
+
+		let center: OSMPoint
+		let radius: Double
+		if points.count == 3, let circum = Self.circumcircle(of: points[0], points[1], points[2]) {
+			center = circum.center
+			radius = circum.radius
+		} else {
+			let centerLatLon = way.centerPoint()
+			center = OSMPoint(x: centerLatLon.lon, y: lat2latp(centerLatLon.lat))
+			let sumR = points.reduce(0.0) { $0 + hypot($1.x - center.x, $1.y - center.y) }
+			radius = sumR / Double(points.count)
+		}
+		guard radius > 0 else {
+			return nil
+		}
+
+		// Determine winding direction via signed Mercator area (more reliable than bearing sums
+		// when points are concave or close to the center).
+		var signedArea2 = 0.0
+		for i in points.indices {
+			let a = points[i]
+			let b = points[(i + 1) % points.count]
+			signedArea2 += a.x * b.y - b.x * a.y
+		}
+		let bearings = points.map { Self.compassBearing(from: center, to: $0) }
+		let dir: Double
+		if abs(signedArea2) > 1e-18 {
+			// Positive area = CCW (bearing decreases -> -1); negative = CW (bearing increases -> +1).
+			dir = signedArea2 < 0 ? 1.0 : -1.0
+		} else {
+			let deltas = bearings.indices.map { i -> Double in
+				var d = bearings[(i + 1) % bearings.count] - bearings[i]
+				if d > 180 { d -= 360 } else if d <= -180 { d += 360 }
+				return d
+			}
+			dir = deltas.reduce(0, +) >= 0 ? 1.0 : -1.0
+		}
+
+		let centerLatLon = Self.latLon(forMercator: center)
+		let radiusMeters = GreatCircleDistance(
+			centerLatLon,
+			Self.latLon(forMercator: OSMPoint(x: center.x, y: center.y + radius)))
+		let minNodeCount = max(6, Int(ceil(6.0 * sqrt(radiusMeters))))
+
+		// Detect whether the way is already a single-loop circle within a 1% radial tolerance.
+		var isAlreadyCircular = nodes.count >= 6
+		if isAlreadyCircular {
+			let radialTolerance = max(1e-9, radius * 0.01)
+			for pt in points {
+				if abs(hypot(pt.x - center.x, pt.y - center.y) - radius) > radialTolerance {
+					isAlreadyCircular = false
+					break
+				}
+			}
+		}
+		if isAlreadyCircular {
+			var totalStep = 0.0
+			for i in bearings.indices {
+				let step = Self.angularOffset(from: bearings[i], to: bearings[(i + 1) % bearings.count], dir: dir)
+				if step <= 1e-6 {
+					isAlreadyCircular = false
+					break
+				}
+				totalStep += step
+			}
+			if abs(totalStep - 360.0) > 1e-2 {
+				isAlreadyCircular = false
+			}
+		}
+
+		return CircularizeGeometry(
+			uniqueNodes: nodes,
+			center: center,
+			radius: radius,
+			dir: dir,
+			minNodeCount: minNodeCount,
+			isAlreadyCircular: isAlreadyCircular)
+	}
+
+	func minimumCircularizeNodeCount(for way: OsmWay) -> Int {
+		return circularizeGeometry(for: way)?.minNodeCount ?? 6
+	}
+
+	func isWayCircular(_ way: OsmWay) -> Bool {
+		return circularizeGeometry(for: way)?.isAlreadyCircular ?? false
 	}
 
 	func canCircularizeWay(_ way: OsmWay, nodeCount: Int) throws -> EditAction {
-		if !way.isClosed() || way.nodes.count < 4 {
+		guard let geom = circularizeGeometry(for: way) else {
 			throw EditError.text(NSLocalizedString("Requires a closed way with at least 3 nodes", comment: ""))
 		}
-		let nodes = Array(way.nodes.dropLast()) // closed ways repeat the first node at the end
+		let nodes = geom.uniqueNodes
+		let center = geom.center
+		let radius = geom.radius
+		let dir = geom.dir
 
-		// Nodes we're not allowed to delete. Node 0 is also pinned because it doubles
-		// as the closing node, which keeps the deletion step simple.
-		func isPinned(_ i: Int) -> Bool {
-			i == 0 || nodes[i].wayCount > 1 || nodes[i].hasInterestingTags() || !nodes[i].parentRelations.isEmpty
+		var targetNodeCount = max(nodeCount, geom.minNodeCount)
+		// Calling circularize a second time on an already-circular way with the same count doubles it.
+		if geom.isAlreadyCircular, targetNodeCount == nodes.count {
+			targetNodeCount = min(1999, nodes.count * 2)
 		}
-		let pinnedCount = nodes.indices.filter(isPinned).count
-		if pinnedCount > nodeCount {
+		targetNodeCount = min(1999, targetNodeCount)
+
+		struct CircleAnchor {
+			let node: OsmNode?
+			let point: OSMPoint
+			let bearing: Double
+			let splitFromWay: OsmWay?
+			let splitIndex: Int?
+		}
+
+		func isProtected(_ node: OsmNode) -> Bool {
+			node.wayCount > 1 || node.hasInterestingTags() || !node.parentRelations.isEmpty
+		}
+
+		var anchors: [CircleAnchor] = []
+		var unpinnedPool: [OsmNode] = []
+
+		for node in nodes {
+			guard isProtected(node) else {
+				unpinnedPool.append(node)
+				continue
+			}
+
+			let nodePt = Self.mercatorPoint(for: node)
+			let otherWays = waysContaining(node).filter { $0 !== way }
+
+			// Collect clean endpoint rays from connected open ways.
+			var endpointRays: [(way: OsmWay, index: Int, neighbor: OSMPoint)] = []
+			var interiorWay: (prev: OSMPoint, next: OSMPoint)?
+			var hasComplexConnection = false
+
+			for otherWay in otherWays {
+				let matches = otherWay.nodes.indices.filter { otherWay.nodes[$0] === node }
+				if !otherWay.isClosed(), matches.count == 1, otherWay.nodes.count >= 2 {
+					let idx = matches[0]
+					if idx == 0 {
+						endpointRays.append((otherWay, 0, Self.mercatorPoint(for: otherWay.nodes[1])))
+					} else if idx == otherWay.nodes.count - 1 {
+						endpointRays.append((otherWay, idx, Self.mercatorPoint(for: otherWay.nodes[idx - 1])))
+					} else {
+						let prevPt = Self.mercatorPoint(for: otherWay.nodes[idx - 1])
+						let nextPt = Self.mercatorPoint(for: otherWay.nodes[idx + 1])
+						if interiorWay == nil {
+							interiorWay = (prevPt, nextPt)
+						} else {
+							hasComplexConnection = true
+						}
+					}
+				} else {
+					hasComplexConnection = true
+				}
+			}
+
+			let fallbackPt = Self.radialProjection(of: nodePt, onto: center, radius: radius)
+
+			if endpointRays.count == 1 && interiorWay == nil && !hasComplexConnection {
+				let pt = Self.intersectRayWithCircle(
+					from: endpointRays[0].neighbor,
+					through: nodePt,
+					center: center,
+					radius: radius) ?? fallbackPt
+				anchors.append(CircleAnchor(
+					node: node,
+					point: pt,
+					bearing: Self.compassBearing(from: center, to: pt),
+					splitFromWay: nil,
+					splitIndex: nil))
+			} else if endpointRays.count >= 2 && interiorWay == nil && !hasComplexConnection
+				&& !node.hasInterestingTags() && node.parentRelations.isEmpty
+			{
+				// Multiple open ways terminate at this untagged junction: place each way's
+				// endpoint on the circle boundary along its own bearing.
+				var placedPoints: [OSMPoint] = []
+				let mergeDist = max(1e-8, radius * 0.01)
+				for (i, ray) in endpointRays.enumerated() {
+					let pt = Self.intersectRayWithCircle(
+						from: ray.neighbor,
+						through: nodePt,
+						center: center,
+						radius: radius) ?? fallbackPt
+					if i == 0 {
+						placedPoints.append(pt)
+						anchors.append(CircleAnchor(
+							node: node,
+							point: pt,
+							bearing: Self.compassBearing(from: center, to: pt),
+							splitFromWay: nil,
+							splitIndex: nil))
+					} else if placedPoints.contains(where: { hypot($0.x - pt.x, $0.y - pt.y) < mergeDist }) {
+						// Intersection coincides with an already-placed junction node; keep shared.
+						continue
+					} else {
+						placedPoints.append(pt)
+						anchors.append(CircleAnchor(
+							node: nil,
+							point: pt,
+							bearing: Self.compassBearing(from: center, to: pt),
+							splitFromWay: ray.way,
+							splitIndex: ray.index))
+					}
+				}
+			} else if let interior = interiorWay, endpointRays.isEmpty, !hasComplexConnection {
+				// Way passes through the node: if one neighbor is inside and one outside,
+				// intersect the straight segment between them with the circle.
+				let dPrev = hypot(interior.prev.x - center.x, interior.prev.y - center.y)
+				let dNext = hypot(interior.next.x - center.x, interior.next.y - center.y)
+				let pt: OSMPoint
+				if (dPrev < radius) != (dNext < radius) {
+					let insidePt = dPrev < radius ? interior.prev : interior.next
+					let outsidePt = dPrev < radius ? interior.next : interior.prev
+					pt = Self.intersectRayWithCircle(
+						from: insidePt,
+						through: outsidePt,
+						center: center,
+						radius: radius) ?? fallbackPt
+				} else {
+					pt = fallbackPt
+				}
+				anchors.append(CircleAnchor(
+					node: node,
+					point: pt,
+					bearing: Self.compassBearing(from: center, to: pt),
+					splitFromWay: nil,
+					splitIndex: nil))
+			} else {
+				anchors.append(CircleAnchor(
+					node: node,
+					point: fallbackPt,
+					bearing: Self.compassBearing(from: center, to: fallbackPt),
+					splitFromWay: nil,
+					splitIndex: nil))
+			}
+		}
+
+		if anchors.count > targetNodeCount {
 			throw EditError.text(String.localizedStringWithFormat(
 				NSLocalizedString("The way has too many nodes that can't be removed.", comment: ""),
-				pinnedCount, nodeCount))
+				anchors.count, targetNodeCount))
 		}
 
-		// Work in Mercator-projected coordinates so the result is round on screen.
-		var center = way.centerPoint()
-		center.lat = lat2latp(center.lat)
-		let radius = AverageDistanceToCenter(way, center)
-
-		// Compass bearing of each node from the center: north = 0, increasing clockwise.
-		let bearings = nodes.map { node in
-			atan2(node.latLon.lon - center.lon, lat2latp(node.latLon.lat) - center.lat) * 180 / .pi
-		}
-		// Signed angular change between consecutive nodes, in (-180, 180].
-		let deltas = bearings.indices.map { i -> Double in
-			var d = bearings[(i + 1) % bearings.count] - bearings[i]
-			if d > 180 { d -= 360 } else if d <= -180 { d += 360 }
-			return d
-		}
-		// Overall direction of travel. Gaps are measured in that direction; a segment
-		// that goes the other way just counts as zero width.
-		let dir: Double = deltas.reduce(0, +) > 0 ? 1 : -1
-		var gaps = deltas.map { max(0, $0 * dir) }
-
-		// Too many nodes: repeatedly remove the removable node whose neighbouring gaps
-		// merge into the smallest one. `keep` holds the surviving original indices;
-		// `gaps[k]` is the angle from keep[k] to keep[k+1].
-		var keep = Array(nodes.indices)
-		while keep.count > nodeCount {
-			let k = keep.indices.filter { !isPinned(keep[$0]) }
-				.min { gaps[$0 - 1] + gaps[$0] < gaps[$1 - 1] + gaps[$1] }! // k > 0 since node 0 is pinned
-			gaps[k - 1] += gaps[k]
-			gaps.remove(at: k)
-			keep.remove(at: k)
-		}
-
-		// Too few nodes: add one at a time to whichever gap currently has the widest spacing.
-		var alloc = [Int](repeating: 0, count: keep.count)
-		for _ in 0..<(nodeCount - keep.count) {
-			let k = gaps.indices.max {
-				gaps[$0] / Double(alloc[$0] + 1) < gaps[$1] / Double(alloc[$1] + 1)
-			}!
-			alloc[k] += 1
-		}
+		let startBearing = Self.compassBearing(from: center, to: Self.mercatorPoint(for: nodes[0]))
 
 		return { [self] in
 			registerUndoCommentString(NSLocalizedString("Make Circular", comment: "Edit action"))
-			let step = dir * 360 / Double(nodeCount)
-			func point(atSlot slot: Int) -> LatLon {
-				let b = (bearings[0] + Double(slot) * step) * .pi / 180
-				return LatLon(latitude: latp2lat(center.lat + cos(b) * radius),
-				              longitude: center.lon + sin(b) * radius)
+
+			func circleLatLon(atBearing degrees: Double) -> LatLon {
+				let rad = degrees * .pi / 180.0
+				return Self.latLon(forMercator: OSMPoint(
+					x: center.x + sin(rad) * radius,
+					y: center.y + cos(rad) * radius))
 			}
-			// Walk backwards so deletions and insertions never shift an index we haven't visited.
-			var slot = nodeCount
-			var k = keep.count - 1
-			for i in nodes.indices.reversed() {
-				if i != keep[k] {
-					deleteNodeUnsafe(inWay: way, index: i, preserveNode: false)
-					continue
+
+			var finalUniqueNodes: [OsmNode] = []
+
+			if anchors.isEmpty {
+				// No protected nodes: distribute all nodes evenly in a single 2π loop.
+				let sortedPool = [nodes[0]] + nodes.dropFirst().sorted { a, b in
+					let oa = Self.angularOffset(
+						from: startBearing,
+						to: Self.compassBearing(from: center, to: Self.mercatorPoint(for: a)),
+						dir: dir)
+					let ob = Self.angularOffset(
+						from: startBearing,
+						to: Self.compassBearing(from: center, to: Self.mercatorPoint(for: b)),
+						dir: dir)
+					return oa < ob
 				}
-				slot -= alloc[k] + 1
-				setLatLon(point(atSlot: slot), forNode: nodes[i])
-				// Insert in reverse at i+1 so the new nodes end up in way order.
-				for m in stride(from: alloc[k], through: 1, by: -1) {
-					addNodeUnsafe(createNode(atLocation: point(atSlot: slot + m)), to: way, at: i + 1)
+				let step = dir * 360.0 / Double(targetNodeCount)
+				for slot in 0..<targetNodeCount {
+					let loc = circleLatLon(atBearing: startBearing + Double(slot) * step)
+					if slot < sortedPool.count {
+						setLatLon(loc, forNode: sortedPool[slot])
+						finalUniqueNodes.append(sortedPool[slot])
+					} else {
+						finalUniqueNodes.append(createNode(atLocation: loc))
+					}
 				}
-				k -= 1
+			} else {
+				// Sort anchors monotonically in winding direction so the loop always spans exactly 2π.
+				let sortedAnchors = anchors.sorted { a, b in
+					Self.angularOffset(from: startBearing, to: a.bearing, dir: dir) <
+						Self.angularOffset(from: startBearing, to: b.bearing, dir: dir)
+				}
+
+				// Compute arc spans between consecutive anchors.
+				var arcSpans: [Double] = []
+				if sortedAnchors.count == 1 {
+					arcSpans = [360.0]
+				} else {
+					for m in sortedAnchors.indices {
+						let nextM = (m + 1) % sortedAnchors.count
+						let span = Self.angularOffset(
+							from: sortedAnchors[m].bearing,
+							to: sortedAnchors[nextM].bearing,
+							dir: dir)
+						arcSpans.append(span)
+					}
+				}
+
+				// Subdivide each arc evenly; anchors closer than targetStep get 0 interior nodes.
+				let targetStep = 360.0 / Double(targetNodeCount)
+				var segments = arcSpans.map { span -> Int in
+					if span <= targetStep {
+						return 1
+					}
+					return max(1, Int(round(span / targetStep)))
+				}
+
+				// Enforce minimum node count and OSM 1999 unique-node ceiling.
+				var totalNodes = segments.reduce(0, +)
+				while totalNodes < geom.minNodeCount {
+					guard let best = arcSpans.indices.max(by: {
+						arcSpans[$0] / Double(segments[$0]) < arcSpans[$1] / Double(segments[$1])
+					}) else { break }
+					segments[best] += 1
+					totalNodes += 1
+				}
+				while totalNodes > 1999 {
+					guard let smallest = arcSpans.indices.filter({ segments[$0] > 1 }).min(by: {
+						arcSpans[$0] / Double(segments[$0]) < arcSpans[$1] / Double(segments[$1])
+					}) else { break }
+					segments[smallest] -= 1
+					totalNodes -= 1
+				}
+
+				let refBearing = sortedAnchors[0].bearing
+				let sortedUnpinned = unpinnedPool.sorted { a, b in
+					let oa = Self.angularOffset(
+						from: refBearing,
+						to: Self.compassBearing(from: center, to: Self.mercatorPoint(for: a)),
+						dir: dir)
+					let ob = Self.angularOffset(
+						from: refBearing,
+						to: Self.compassBearing(from: center, to: Self.mercatorPoint(for: b)),
+						dir: dir)
+					return oa < ob
+				}
+				var unpinnedIndex = 0
+
+				for m in sortedAnchors.indices {
+					let anchor = sortedAnchors[m]
+					let anchorLoc = Self.latLon(forMercator: anchor.point)
+					let anchorNode: OsmNode
+					if let existing = anchor.node {
+						setLatLon(anchorLoc, forNode: existing)
+						anchorNode = existing
+					} else {
+						let splitNode = createNode(atLocation: anchorLoc)
+						if let otherWay = anchor.splitFromWay, let idx = anchor.splitIndex,
+						   idx < otherWay.nodes.count
+						{
+							addNodeUnsafe(splitNode, to: otherWay, at: idx)
+							deleteNodeUnsafe(inWay: otherWay, index: idx + 1, preserveNode: false)
+						}
+						anchorNode = splitNode
+					}
+					finalUniqueNodes.append(anchorNode)
+
+					let segCount = segments[m]
+					if segCount > 1 {
+						let arcStep = dir * arcSpans[m] / Double(segCount)
+						for s in 1..<segCount {
+							let loc = circleLatLon(atBearing: anchor.bearing + Double(s) * arcStep)
+							if unpinnedIndex < sortedUnpinned.count {
+								let reused = sortedUnpinned[unpinnedIndex]
+								unpinnedIndex += 1
+								setLatLon(loc, forNode: reused)
+								finalUniqueNodes.append(reused)
+							} else {
+								finalUniqueNodes.append(createNode(atLocation: loc))
+							}
+						}
+					}
+				}
+			}
+
+			// Rebuild way.nodes in a single closed loop; adding first keeps surviving nodes' wayCount > 0
+			// while trailing deletions clean up any removed unpinned nodes and duplicate references.
+			let closedNodes = finalUniqueNodes + [finalUniqueNodes[0]]
+			for i in closedNodes.indices {
+				addNodeUnsafe(closedNodes[i], to: way, at: i)
+			}
+			while way.nodes.count > closedNodes.count {
+				deleteNodeUnsafe(inWay: way, index: way.nodes.count - 1, preserveNode: false)
 			}
 		}
 	}
