@@ -6,6 +6,7 @@
 //  Copyright © 2019 Bryce Cogswell. All rights reserved.
 //
 
+import CoreLocation
 @testable import Go_Map__
 import XCTest
 
@@ -36,261 +37,195 @@ class OSMMapDataTestCase: XCTestCase {
 		               hostname)
 	}
 
-	private func makeClosedWay(_ coords: [(Double, Double)]) -> OsmWay {
+	private func makeGeometryWay(_ points: [(Double, Double)], closed: Bool = false) -> OsmWay {
 		let way = mapData.createWay()
-		var created: [OsmNode] = []
-		for (lat, lon) in coords {
-			let node = mapData.createNode(atLocation: LatLon(latitude: lat, longitude: lon))
-			created.append(node)
+		for (x, y) in points {
+			let node = mapData.createNode(atLocation: LatLon(latitude: latp2lat(y), longitude: x))
 			mapData.addNodeUnsafe(node, to: way, at: way.nodes.count)
 		}
-		if let first = created.first {
+		if closed, let first = way.nodes.first {
 			mapData.addNodeUnsafe(first, to: way, at: way.nodes.count)
 		}
 		return way
 	}
 
-	private func assertEvenlySpacedCircle(_ way: OsmWay, file: StaticString = #filePath, line: UInt = #line) {
-		XCTAssertTrue(way.isClosed(), file: file, line: line)
-		let uniqueNodes = Array(way.nodes.dropLast())
-		XCTAssertGreaterThanOrEqual(uniqueNodes.count, 6, file: file, line: line)
-		XCTAssertEqual(Set(uniqueNodes.map(\.ident)).count, uniqueNodes.count, file: file, line: line)
+	private func makeCircle(_ radius: Double, _ degrees: [Double]) -> OsmWay {
+		return makeGeometryWay(degrees.map { degree in
+			let angle = degree * Double.pi / 180.0
+			return (radius * cos(angle), radius * sin(angle))
+		}, closed: true)
+	}
 
-		var center = way.centerPoint()
-		center.lat = lat2latp(center.lat)
-		let radii = uniqueNodes.map { hypot($0.latLon.lon - center.lon, lat2latp($0.latLon.lat) - center.lat) }
-		let avgRadius = radii.reduce(0, +) / Double(radii.count)
-		for r in radii {
-			XCTAssertEqual(r, avgRadius, accuracy: avgRadius * 1e-6, file: file, line: line)
-		}
+	private func applyAutomaticCircle(_ way: OsmWay) throws {
+		let edit = try mapData.canCircularizeWayAutomatically(way)
+		edit()
+	}
 
-		let chords = uniqueNodes.indices.map { i -> Double in
-			let a = uniqueNodes[i]
-			let b = uniqueNodes[(i + 1) % uniqueNodes.count]
-			return hypot(b.latLon.lon - a.latLon.lon, lat2latp(b.latLon.lat) - lat2latp(a.latLon.lat))
-		}
-		let expectedChord = 2 * avgRadius * sin(.pi / Double(uniqueNodes.count))
-		for chord in chords {
-			XCTAssertEqual(chord, expectedChord, accuracy: avgRadius * 1e-6, file: file, line: line)
+	private func assertSameLocation(_ actual: LatLon, _ expected: LatLon,
+	                                file: StaticString = #filePath, line: UInt = #line)
+	{
+		XCTAssertEqual(actual.lat, expected.lat, file: file, line: line)
+		XCTAssertEqual(actual.lon, expected.lon, file: file, line: line)
+	}
+
+	private func cornerCosine(_ way: OsmWay, _ i: Int) -> Double {
+		let count = way.nodes.count
+		let a = way.nodes[(i + count - 1) % count].latLon
+		let b = way.nodes[i].latLon
+		let c = way.nodes[(i + 1) % count].latLon
+		let u = OSMPoint(x: a.lon - b.lon, y: lat2latp(a.lat) - lat2latp(b.lat))
+		let v = OSMPoint(x: c.lon - b.lon, y: lat2latp(c.lat) - lat2latp(b.lat))
+		return Dot(u, v) / (hypot(u.x, u.y) * hypot(v.x, v.y))
+	}
+
+	func testAutomaticCircularizationUsesRadiusBasedInitialDensity() throws {
+		// Four points on a slightly elliptical outline, roughly 102 m radius.
+		let way = makeGeometryWay([(0.001, 0), (0, 0.00084), (-0.001, 0), (0, -0.00084)], closed: true)
+		let oldNodes = Array(way.nodes.dropLast())
+		let start = way.centerPoint()
+		let projectedLat = lat2latp(start.lat)
+		let projectedRadius = oldNodes.reduce(0.0) { sum, node in
+			return sum + hypot(node.latLon.lon - start.lon, lat2latp(node.latLon.lat) - projectedLat)
+		} / Double(oldNodes.count)
+		let radius = CLLocation(latitude: start.lat, longitude: start.lon).distance(from:
+			CLLocation(latitude: latp2lat(projectedLat + projectedRadius), longitude: start.lon))
+		let expected = max(6, Int(2.0 * ceil(3.0 * sqrt(radius))))
+		try applyAutomaticCircle(way)
+		XCTAssertEqual(way.nodes.count - 1, expected)
+		XCTAssertTrue(way.isClosed())
+	}
+
+	func testAutomaticCircularDetailDoublesTwiceAndStopsAtDensityCeiling() throws {
+		let equator = CLLocation(latitude: 0, longitude: 0)
+		let referenceRadius = equator.distance(from: CLLocation(latitude: latp2lat(0.001), longitude: 0))
+		// A radius slightly above 100 m gives a whole-node ceiling of 240.
+		let r = 0.001 * 100.25 / referenceRadius
+		let way = makeCircle(r, (0..<60).map { Double($0) * 6.0 })
+		let original = Array(way.nodes.dropLast())
+		let positions = original.map(\.latLon)
+		try applyAutomaticCircle(way)
+		XCTAssertEqual(way.nodes.count - 1, 120)
+		XCTAssertEqual(way.nodes[1].latLon.lon, r * cos(Double.pi / 60.0), accuracy: 1e-7)
+		try applyAutomaticCircle(way)
+		XCTAssertEqual(way.nodes.count - 1, 240)
+		let atCeiling = way.nodes.map(\.ident)
+		let atCeilingPositions = way.nodes.map(\.latLon)
+		try applyAutomaticCircle(way)
+		XCTAssertEqual(way.nodes.map(\.ident), atCeiling)
+		for (node, position) in zip(way.nodes, atCeilingPositions) { assertSameLocation(node.latLon, position) }
+		for (node, position) in zip(original, positions) {
+			XCTAssertTrue(way.nodes.contains(where: { $0 === node }))
+			assertSameLocation(node.latLon, position)
 		}
 	}
 
-	func testCircularizeEnforcesMinimumSixNodesForTinyCircle() throws {
-		// ~0.5m radius near equator: 6 * sqrt(0.5) ≈ 4.24 -> clamped to minimum 6 nodes
-		let d = 0.0000045
-		let way = makeClosedWay([
-			(0, d),
-			(d, 0),
-			(0, -d),
-			(-d, 0)
-		])
-		let action = try mapData.canCircularizeWay(way, nodeCount: 3)
-		action()
-		XCTAssertEqual(way.nodes.count - 1, 6)
-		assertEvenlySpacedCircle(way)
-	}
-
-	func testCircularizeIncreasesNodeCountToSixTimesSqrtRadius() throws {
-		// ~100m radius at 45° latitude: 6 * sqrt(100) = 60 nodes
-		let lat0 = 45.0
-		let dLat = 100.0 / 111_320.0
-		let dLon = dLat / cos(lat0 * .pi / 180)
-		let way = makeClosedWay([
-			(lat0 + dLat, 0),
-			(lat0, dLon),
-			(lat0 - dLat, 0),
-			(lat0, -dLon)
-		])
-		let action = try mapData.canCircularizeWay(way, nodeCount: 12)
-		action()
-		let count = way.nodes.count - 1
-		XCTAssertGreaterThanOrEqual(count, 60)
-		assertEvenlySpacedCircle(way)
-	}
-
-	func testCircularizeEvenlySpacesWayWithDuplicateNodeReference() throws {
-		let d = 0.0001
-		let n0 = mapData.createNode(atLocation: LatLon(latitude: d, longitude: 0))
-		let n1 = mapData.createNode(atLocation: LatLon(latitude: 0, longitude: d))
-		let n2 = mapData.createNode(atLocation: LatLon(latitude: -d, longitude: 0))
-		let n3 = mapData.createNode(atLocation: LatLon(latitude: 0, longitude: -d))
-		let way = mapData.createWay()
-		for node in [n0, n1, n2, n1, n3, n0] {
-			mapData.addNodeUnsafe(node, to: way, at: way.nodes.count)
-		}
-		let action = try mapData.canCircularizeWay(way, nodeCount: 12)
-		action()
-		assertEvenlySpacedCircle(way)
-	}
-
-	func testCircularizeSecondPassDoublesNodeCount() throws {
-		let d = 0.00001
-		let way = makeClosedWay([
-			(0, d),
-			(d, 0),
-			(0, -d),
-			(-d, 0)
-		])
-		let first = try mapData.canCircularizeWay(way, nodeCount: 12)
-		first()
-		XCTAssertEqual(way.nodes.count - 1, 12)
-		XCTAssertTrue(mapData.isWayCircular(way))
-
-		let second = try mapData.canCircularizeWay(way, nodeCount: 12)
-		second()
+	func testCircularDetailAddsOnePointPerGapToRegularTwelveNodeCircle() throws {
+		let way = makeCircle(0.00004, (0..<12).map { Double($0) * 30.0 })
+		let before = Array(way.nodes.dropLast())
+		let coords = before.map(\.latLon)
+		try applyAutomaticCircle(way)
 		XCTAssertEqual(way.nodes.count - 1, 24)
-		assertEvenlySpacedCircle(way)
-	}
-
-	func testCircularizeTriangleUsesCircumcircle() throws {
-		// Three points on a circle centered at (0, 0) with Mercator radius r = 0.00002
-		let r = 0.00002
-		let angles = [10.0, 95.0, 230.0]
-		let coords = angles.map { deg -> (Double, Double) in
-			let rad = deg * .pi / 180.0
-			return (latp2lat(cos(rad) * r), sin(rad) * r)
-		}
-		let way = makeClosedWay(coords)
-		let action = try mapData.canCircularizeWay(way, nodeCount: 16)
-		action()
-		assertEvenlySpacedCircle(way)
-		for node in way.nodes.dropLast() {
-			let dist = hypot(node.latLon.lon, lat2latp(node.latLon.lat))
-			XCTAssertEqual(dist, r, accuracy: r * 1e-5)
+		for i in before.indices {
+			XCTAssertTrue(way.nodes[i * 2] === before[i])
+			assertSameLocation(way.nodes[i * 2].latLon, coords[i])
 		}
 	}
 
-	func testCircularizePreventsDoubleLoopForConcaveWay() throws {
-		// Way with points pulled past/near the center that could otherwise cause a 4π loop
-		let r = 0.00003
-		let way = makeClosedWay([
-			(r, 0),
-			(0.05 * r, 0.05 * r),
-			(0, r),
-			(-0.05 * r, 0.05 * r),
-			(-r, 0),
-			(0, -r)
-		])
-		let action = try mapData.canCircularizeWay(way, nodeCount: 16)
-		action()
-		assertEvenlySpacedCircle(way)
-		XCTAssertTrue(mapData.isWayCircular(way))
+	func testCircularDetailRedistributesOnlyUnprotectedNodesAndKeepsJunctions() throws {
+		let way = makeCircle(0.0009, [0, 10, 90, 140, 210, 300])
+		let original = Array(way.nodes.dropLast())
+		let positions = original.map(\.latLon)
+		let shared = original[0]
+		let branchA = makeGeometryWay([(0.002, 0.001)])
+		let branchB = makeGeometryWay([(0.002, -0.001)])
+		mapData.addNodeUnsafe(shared, to: branchA, at: branchA.nodes.count)
+		mapData.addNodeUnsafe(shared, to: branchB, at: branchB.nodes.count)
+		mapData.setTags(["highway": "crossing"], for: original[3])
+
+		try applyAutomaticCircle(way)
+		XCTAssertEqual(way.nodes.count - 1, 12)
+		XCTAssertTrue(branchA.nodes.last === shared)
+		XCTAssertTrue(branchB.nodes.last === shared)
+		assertSameLocation(shared.latLon, positions[0])
+		assertSameLocation(original[3].latLon, positions[3])
+		XCTAssertNotEqual(original[1].latLon.lon, positions[1].lon)
+		// The first arc contains six equally spaced segments from 0° to 140°.
+		for i in 1..<6 {
+			let loc = way.nodes[i].latLon
+			let angle = atan2(lat2latp(loc.lat), loc.lon) * 180.0 / Double.pi
+			XCTAssertEqual(angle, Double(i) * 140.0 / 6.0, accuracy: 0.02)
+		}
+		let oldIDs = Set(original.map(\.ident))
+		let survivingIDs = way.nodes.dropLast().map(\.ident).filter { oldIDs.contains($0) }
+		XCTAssertEqual(survivingIDs, original.map(\.ident))
 	}
 
-	func testCircularizePreservesIntersectingWayBearing() throws {
-		let d = 0.00002
-		let way = makeClosedWay([
-			(d, 0),
-			(0, d),
-			(-d, 0),
-			(0, -d)
-		])
-		let shared = way.nodes[0]
-		// Intersecting way approaching from outside at a 30° angle from north
-		let outer = mapData.createNode(atLocation: LatLon(latitude: d * 3.0, longitude: d * 1.0))
-		let road = mapData.createWay()
-		mapData.addNodeUnsafe(outer, to: road, at: 0)
-		mapData.addNodeUnsafe(shared, to: road, at: 1)
+	func testCircularDetailSkipsShortGapsAndSharedEdges() throws {
+		let way = makeCircle(0.0001, [0, 0.01, 70, 140, 210, 280])
+		let shortEnd = way.nodes[1]
+		let commonA = way.nodes[3]
+		let commonB = way.nodes[4]
+		mapData.setTags(["barrier": "gate"], for: way.nodes[0])
+		mapData.setTags(["barrier": "gate"], for: shortEnd)
+		let other = mapData.createWay()
+		mapData.addNodeUnsafe(commonA, to: other, at: 0)
+		mapData.addNodeUnsafe(commonB, to: other, at: 1)
 
-		let origBearing = atan2(shared.latLon.lon - outer.latLon.lon,
-		                        lat2latp(shared.latLon.lat) - lat2latp(outer.latLon.lat))
-		let action = try mapData.canCircularizeWay(way, nodeCount: 12)
-		action()
-
-		let newBearing = atan2(shared.latLon.lon - outer.latLon.lon,
-		                       lat2latp(shared.latLon.lat) - lat2latp(outer.latLon.lat))
-		XCTAssertEqual(newBearing, origBearing, accuracy: 1e-6)
-		XCTAssertTrue(mapData.isWayCircular(way))
+		try applyAutomaticCircle(way)
+		XCTAssertEqual(way.nodes.count - 1, 10)
+		XCTAssertTrue(way.nodes[1] === shortEnd)
+		let i = try XCTUnwrap(way.nodes.firstIndex(where: { $0 === commonA }))
+		XCTAssertTrue(way.nodes[i + 1] === commonB)
+		XCTAssertEqual(other.nodes.count, 2)
 	}
 
-	func testCircularizePreservesInteriorWayVector() throws {
-		let d = 0.00002
-		let way = makeClosedWay([
-			(d * 1.4, 0),
-			(0, d),
-			(-d, 0),
-			(0, -d)
-		])
-		let shared = way.nodes[0]
-		let interior = mapData.createNode(atLocation: LatLon(latitude: d * 0.1, longitude: d * 0.2))
-		let spoke = mapData.createWay()
-		mapData.addNodeUnsafe(interior, to: spoke, at: 0)
-		mapData.addNodeUnsafe(shared, to: spoke, at: 1)
-
-		let origBearing = atan2(shared.latLon.lon - interior.latLon.lon,
-		                        lat2latp(shared.latLon.lat) - lat2latp(interior.latLon.lat))
-		let action = try mapData.canCircularizeWay(way, nodeCount: 12)
-		action()
-
-		let newBearing = atan2(shared.latLon.lon - interior.latLon.lon,
-		                       lat2latp(shared.latLon.lat) - lat2latp(interior.latLon.lat))
-		XCTAssertEqual(newBearing, origBearing, accuracy: 1e-6)
-		XCTAssertTrue(mapData.isWayCircular(way))
+	func testCircularDetailStopsAtOSMWayLimitIncludingClosure() throws {
+		let way = makeCircle(0.12, (0..<1200).map { Double($0) * 0.3 })
+		try applyAutomaticCircle(way)
+		XCTAssertEqual(way.nodes.count, 2000)
+		XCTAssertTrue(way.nodes.first === way.nodes.last)
+		try applyAutomaticCircle(way)
+		XCTAssertEqual(way.nodes.count, 2000)
 	}
 
-	func testCircularizeSplitsMultiLineJunctionOntoCircle() throws {
-		let d = 0.00002
-		let way = makeClosedWay([
-			(d * 1.8, 0),
-			(0, d),
-			(-d, 0),
-			(0, -d)
-		])
-		let shared = way.nodes[0]
-		let outerA = mapData.createNode(atLocation: LatLon(latitude: d * 3.0, longitude: -d * 0.8))
-		let outerB = mapData.createNode(atLocation: LatLon(latitude: d * 3.0, longitude: d * 0.8))
-		let roadA = mapData.createWay()
-		mapData.addNodeUnsafe(outerA, to: roadA, at: 0)
-		mapData.addNodeUnsafe(shared, to: roadA, at: 1)
-		let roadB = mapData.createWay()
-		mapData.addNodeUnsafe(outerB, to: roadB, at: 0)
-		mapData.addNodeUnsafe(shared, to: roadB, at: 1)
-
-		let bearingA = atan2(shared.latLon.lon - outerA.latLon.lon,
-		                     lat2latp(shared.latLon.lat) - lat2latp(outerA.latLon.lat))
-		let bearingB = atan2(shared.latLon.lon - outerB.latLon.lon,
-		                     lat2latp(shared.latLon.lat) - lat2latp(outerB.latLon.lat))
-
-		let action = try mapData.canCircularizeWay(way, nodeCount: 16)
-		action()
-
-		let endA = roadA.nodes.last!
-		let endB = roadB.nodes.last!
-		XCTAssertTrue(way.nodes.contains(endA))
-		XCTAssertTrue(way.nodes.contains(endB))
-		XCTAssertNotEqual(endA.ident, endB.ident)
-		let newBearingA = atan2(endA.latLon.lon - outerA.latLon.lon,
-		                        lat2latp(endA.latLon.lat) - lat2latp(outerA.latLon.lat))
-		let newBearingB = atan2(endB.latLon.lon - outerB.latLon.lon,
-		                        lat2latp(endB.latLon.lat) - lat2latp(outerB.latLon.lat))
-		XCTAssertEqual(newBearingA, bearingA, accuracy: 1e-6)
-		XCTAssertEqual(newBearingB, bearingB, accuracy: 1e-6)
-		XCTAssertTrue(mapData.isWayCircular(way))
+	func testOrthogonalizeOpenLOnlyMovesMiddleNode() throws {
+		let way = makeGeometryWay([(0, 0), (0.0001, 0), (0.00011, 0.0001)])
+		let endpoints = [way.nodes[0].latLon, way.nodes[2].latLon]
+		let edit = try mapData.canOrthogonalizeWay(way)
+		edit()
+		XCTAssertFalse(way.isClosed())
+		XCTAssertEqual(way.nodes.count, 3)
+		assertSameLocation(way.nodes[0].latLon, endpoints[0])
+		assertSameLocation(way.nodes[2].latLon, endpoints[1])
+		XCTAssertEqual(cornerCosine(way, 1), 0, accuracy: 0.002)
 	}
 
-	func testCircularizeDistributesNodesSmoothlyBetweenPinnedNodes() throws {
-		// Two tagged pinned nodes 10° apart on a 12-node circle (target spacing = 30°)
-		let r = 0.00002
-		let way = makeClosedWay([
-			(latp2lat(r), 0),
-			(latp2lat(cos(10.0 * .pi / 180.0) * r), sin(10.0 * .pi / 180.0) * r),
-			(0, r),
-			(latp2lat(-r), 0),
-			(0, -r)
-		])
-		let pinA = way.nodes[0]
-		let pinB = way.nodes[1]
-		mapData.setTags(["highway": "crossing"], for: pinA)
-		mapData.setTags(["highway": "crossing"], for: pinB)
+	func testOrthogonalizeOpenLIgnoresOtherAnglesAndProtectedMiddle() throws {
+		for (x, y, protect) in [(0.0, 0.0001, false), (0.0002, 0.000006, false), (0.00011, 0.0001, true)] {
+			let way = makeGeometryWay([(0, 0), (0.0001, 0), (x, y)])
+			if protect { mapData.setTags(["barrier": "gate"], for: way.nodes[1]) }
+			let original = way.nodes.map(\.latLon)
+			let edit = try mapData.canOrthogonalizeWay(way)
+			edit()
+			for (node, coordinate) in zip(way.nodes, original) { assertSameLocation(node.latLon, coordinate) }
+		}
+	}
 
-		let action = try mapData.canCircularizeWay(way, nodeCount: 12)
-		action()
-
-		XCTAssertTrue(mapData.isWayCircular(way))
-		let unique = Array(way.nodes.dropLast())
-		let idxA = try XCTUnwrap(unique.firstIndex(of: pinA))
-		let idxB = try XCTUnwrap(unique.firstIndex(of: pinB))
-		// PinA and PinB are closer than target spacing (30°), so they remain adjacent with 0 interior nodes.
-		XCTAssertEqual((idxB - idxA + unique.count) % unique.count, 1)
+	func testOrthogonalizeOpenUKeepsProtectedEndpointsAndStaysOpen() throws {
+		let way = makeGeometryWay([(0, 0), (0.000007, 0.0001), (0.000106, 0.000095), (0.000102, 0)])
+		let first = way.nodes[0]
+		let other = makeGeometryWay([(-0.0001, 0)])
+		mapData.addNodeUnsafe(first, to: other, at: other.nodes.count)
+		mapData.setTags(["barrier": "gate"], for: way.nodes[3])
+		let positions = way.nodes.map(\.latLon)
+		let originalIDs = way.nodes.map(\.ident)
+		let edit = try mapData.canOrthogonalizeWay(way)
+		edit()
+		XCTAssertFalse(way.isClosed())
+		XCTAssertEqual(way.nodes.map(\.ident), originalIDs)
+		XCTAssertTrue(other.nodes.last === first)
+		assertSameLocation(way.nodes[0].latLon, positions[0])
+		assertSameLocation(way.nodes[3].latLon, positions[3])
+		for i in 0..<4 { XCTAssertEqual(cornerCosine(way, i), 0, accuracy: 0.002) }
 	}
 }

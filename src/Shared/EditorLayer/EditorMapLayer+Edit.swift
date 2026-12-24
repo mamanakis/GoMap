@@ -773,7 +773,7 @@ extension EditorMapLayer {
 						.CREATE_RELATION
 					]
 				} else {
-					// line
+					// An open L or U can be squared without closing the way.
 					if selectedWay.nodes.count >= 3 {
 						actionList.append(.RECTANGULARIZE)
 					}
@@ -906,19 +906,12 @@ extension EditorMapLayer {
 				}
 			case .CIRCULARIZE:
 				guard let way = selectedWay else { return }
-				let minCount = mapData.minimumCircularizeNodeCount(for: way)
-				let isAlreadyCircular = mapData.isWayCircular(way)
-				let currentUniqueCount = Set(way.nodes.dropLast().map(\.ident)).count
-				let doubledCount = min(1999, currentUniqueCount * 2)
-				let standardCounts = [6, 8, 10, 12, 16, 20, 24, 32]
-				var counts = standardCounts.filter { $0 >= minCount }
-				if !counts.contains(minCount) {
-					counts.insert(minCount, at: 0)
+				if UIDevice.current.userInterfaceIdiom == .phone {
+					let circle = try mapData.canCircularizeWayAutomatically(way)
+					circle()
+					break // refresh the editor through the normal synchronous edit path
 				}
-				if isAlreadyCircular, doubledCount >= minCount, !counts.contains(doubledCount) {
-					counts.append(doubledCount)
-					counts.sort()
-				}
+				let counts = [3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32]
 				// Validate that the way can be circularized at all (using max node count)
 				_ = try mapData.canCircularizeWay(way, nodeCount: counts.last!)
 				// Present a menu to choose node count
